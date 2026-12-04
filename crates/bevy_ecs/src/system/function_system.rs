@@ -43,7 +43,12 @@ pub struct SystemMeta {
 
 impl SystemMeta {
     pub(crate) fn new<T>() -> Self {
-        let name = DebugName::type_name::<T>();
+        Self::named(DebugName::type_name::<T>())
+    }
+
+    /// Makes the meta of the system called `name`, whatever its type, so the spans below are
+    /// compiled once rather than for every system.
+    fn named(name: DebugName) -> Self {
         Self {
             // These spans are initialized during plugin build, so we set the parent to `None` to prevent
             // them from being children of the span that is measuring the plugin build time.
