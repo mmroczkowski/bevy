@@ -173,6 +173,10 @@ pub(crate) trait BundleComponentStatus {
     /// Callers must ensure that index is always a valid bundle index for the
     /// Bundle associated with this [`BundleComponentStatus`]
     unsafe fn get_status(&self, index: usize) -> ComponentStatus;
+
+    /// The archetype edge whose statuses are reported, or `None` when every component counts as
+    /// added, as while spawning.
+    fn archetype_after_insert(&self) -> Option<&ArchetypeAfterBundleInsert>;
 }
 
 impl BundleComponentStatus for ArchetypeAfterBundleInsert {
@@ -180,6 +184,11 @@ impl BundleComponentStatus for ArchetypeAfterBundleInsert {
     unsafe fn get_status(&self, index: usize) -> ComponentStatus {
         // SAFETY: caller has ensured index is a valid bundle index for this bundle
         unsafe { *self.bundle_status.get_unchecked(index) }
+    }
+
+    #[inline]
+    fn archetype_after_insert(&self) -> Option<&ArchetypeAfterBundleInsert> {
+        Some(self)
     }
 }
 
@@ -190,6 +199,11 @@ impl BundleComponentStatus for SpawnBundleStatus {
     unsafe fn get_status(&self, _index: usize) -> ComponentStatus {
         // Components inserted during a spawn call are always treated as added.
         ComponentStatus::Added
+    }
+
+    #[inline]
+    fn archetype_after_insert(&self) -> Option<&ArchetypeAfterBundleInsert> {
+        None
     }
 }
 

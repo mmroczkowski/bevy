@@ -9,7 +9,7 @@ use core::{any::TypeId, ptr::NonNull};
 use indexmap::{IndexMap, IndexSet};
 
 use crate::{
-    archetype::{Archetype, BundleComponentStatus, ComponentStatus},
+    archetype::{Archetype, ArchetypeAfterBundleInsert, BundleComponentStatus, ComponentStatus},
     bundle::{Bundle, DynamicBundle},
     change_detection::{MaybeLocation, Tick},
     component::{
@@ -19,6 +19,106 @@ use crate::{
     query::DebugCheckedUnwrap as _,
     storage::{SparseSetIndex, SparseSets, Storages, Table, TableRow},
 };
+
+/// Writes a bundle's components into an entity's storages, one at each call in bundle order.
+///
+/// It knows nothing of the bundle's type, so with the `trace` feature, which marks a development
+/// build, its code is compiled once in this crate rather than again for every bundle type spawned
+/// or inserted anywhere. Without it the code is inlined into each bundle type's as before, which
+/// saves a call for every component written.
+struct BundleComponentWriter<'a> {
+    bundle_info: &'a BundleInfo,
+    table: &'a mut Table,
+    sparse_sets: &'a mut SparseSets,
+    archetype_after_insert: Option<&'a ArchetypeAfterBundleInsert>,
+    entity: Entity,
+    table_row: TableRow,
+    change_tick: Tick,
+    insert_mode: InsertMode,
+    caller: MaybeLocation,
+    bundle_component: usize,
+}
+
+impl BundleComponentWriter<'_> {
+    /// # Safety
+    /// The returned closure must be called exactly as [`DynamicBundle::get_components`] calls
+    /// it for the bundle type of this writer's [`BundleInfo`], under the preconditions of
+    /// [`BundleInfo::write_components`].
+    #[inline]
+    unsafe fn write_each(&mut self) -> impl FnMut(StorageType, OwningPtr<'_>) {
+        // SAFETY: upheld by the caller.
+        move |storage_type, component_ptr| unsafe { self.write(storage_type, component_ptr) }
+    }
+
+    /// # Safety
+    /// `component_ptr` must point to the bundle's next component in bundle order, stored as
+    /// `storage_type`, under the preconditions of [`BundleInfo::write_components`].
+    #[cfg_attr(not(feature = "trace"), inline(always))]
+    unsafe fn write(&mut self, storage_type: StorageType, component_ptr: OwningPtr<'_>) {
+        // SAFETY: bundle_component is a valid index per unsafe bundle impl
+        let component_id = *unsafe {
+            self.bundle_info
+                .contributed_component_ids
+                .get_unchecked(self.bundle_component)
+        };
+        let status = match self.archetype_after_insert {
+            // SAFETY: bundle_component is a valid index per unsafe bundle impl
+            Some(archetype_after_insert) => unsafe {
+                archetype_after_insert.get_status(self.bundle_component)
+            },
+            None => ComponentStatus::Added,
+        };
+        let (table_row, change_tick, caller) = (self.table_row, self.change_tick, self.caller);
+        match storage_type {
+            StorageType::Table => {
+                let column =
+                    // SAFETY: If component_id is in self.component_ids, BundleInfo::new ensures that
+                    // the target table contains the component.
+                    unsafe { self.table.get_column_mut(component_id).debug_checked_unwrap() };
+                match (status, self.insert_mode) {
+                    // SAFETY:
+                    // - table_row valid per preconditions
+                    // - component_ptr valid per unsafe bundle impl
+                    (ComponentStatus::Added, _) => unsafe {
+                        column.initialize(table_row, component_ptr, change_tick, caller);
+                    },
+                    // SAFETY:
+                    // - table_row valid per preconditions
+                    // - component_ptr valid per unsafe bundle impl
+                    // - component exists per bundle_component_status requirements
+                    (ComponentStatus::Existing, InsertMode::Replace) => unsafe {
+                        column.replace(table_row, component_ptr, change_tick, caller);
+                    },
+                    (ComponentStatus::Existing, InsertMode::Keep) => {
+                        if let Some(drop_fn) = self.table.get_drop_for(component_id) {
+                            // SAFETY: component_ptr valid per unsafe bundle impl
+                            unsafe { drop_fn(component_ptr) };
+                        }
+                    }
+                }
+            }
+            StorageType::SparseSet => {
+                let sparse_set =
+                    // SAFETY: If component_id is in self.component_ids, BundleInfo::new ensures that
+                    // a sparse set exists for the component.
+                    unsafe { self.sparse_sets.get_mut(component_id).debug_checked_unwrap() };
+                match (status, self.insert_mode) {
+                    // SAFETY: component_ptr valid per unsafe bundle impl
+                    (ComponentStatus::Added, _) | (_, InsertMode::Replace) => unsafe {
+                        sparse_set.insert(self.entity, component_ptr, change_tick, caller);
+                    },
+                    (ComponentStatus::Existing, InsertMode::Keep) => {
+                        if let Some(drop_fn) = sparse_set.get_drop() {
+                            // SAFETY: component_ptr valid per unsafe bundle impl
+                            unsafe { drop_fn(component_ptr) };
+                        }
+                    }
+                }
+            }
+        }
+        self.bundle_component += 1;
+    }
+}
 
 /// For a specific [`World`], this stores a unique value identifying a type of a registered [`Bundle`].
 ///
@@ -251,74 +351,25 @@ impl BundleInfo {
         insert_mode: InsertMode,
         caller: MaybeLocation,
     ) {
-        // NOTE: get_components calls `write_component` on each component in "bundle order".
-        // bundle_info.component_ids are also in "bundle order"
-        let mut bundle_component = 0;
-        let mut write_component = bind_lifetime(|storage_type, component_ptr| {
-            // SAFETY: bundle_component is a valid index per unsafe bundle impl
-            let component_id = *unsafe {
-                self.contributed_component_ids
-                    .get_unchecked(bundle_component)
-            };
-            // SAFETY: bundle_component is a valid index per unsafe bundle impl
-            let status = unsafe { bundle_component_status.get_status(bundle_component) };
-            match storage_type {
-                StorageType::Table => {
-                    let column =
-                        // SAFETY: If component_id is in self.component_ids, BundleInfo::new ensures that
-                        // the target table contains the component.
-                        unsafe { table.get_column_mut(component_id).debug_checked_unwrap() };
-                    match (status, insert_mode) {
-                        // SAFETY:
-                        // - table_row valid per preconditions
-                        // - component_ptr valid per unsafe bundle impl
-                        (ComponentStatus::Added, _) => unsafe {
-                            column.initialize(table_row, component_ptr, change_tick, caller);
-                        },
-                        // SAFETY:
-                        // - table_row valid per preconditions
-                        // - component_ptr valid per unsafe bundle impl
-                        // - component exists per bundle_component_status requirements
-                        (ComponentStatus::Existing, InsertMode::Replace) => unsafe {
-                            column.replace(table_row, component_ptr, change_tick, caller);
-                        },
-                        (ComponentStatus::Existing, InsertMode::Keep) => {
-                            if let Some(drop_fn) = table.get_drop_for(component_id) {
-                                // SAFETY: component_ptr valid per unsafe bundle impl
-                                unsafe { drop_fn(component_ptr) };
-                            }
-                        }
-                    }
-                }
-                StorageType::SparseSet => {
-                    let sparse_set =
-                        // SAFETY: If component_id is in self.component_ids, BundleInfo::new ensures that
-                        // a sparse set exists for the component.
-                        unsafe { sparse_sets.get_mut(component_id).debug_checked_unwrap() };
-                    match (status, insert_mode) {
-                        // SAFETY: component_ptr valid per unsafe bundle impl
-                        (ComponentStatus::Added, _) | (_, InsertMode::Replace) => unsafe {
-                            sparse_set.insert(entity, component_ptr, change_tick, caller);
-                        },
-                        (ComponentStatus::Existing, InsertMode::Keep) => {
-                            if let Some(drop_fn) = sparse_set.get_drop() {
-                                // SAFETY: component_ptr valid per unsafe bundle impl
-                                unsafe { drop_fn(component_ptr) };
-                            }
-                        }
-                    }
-                }
-            }
-            bundle_component += 1;
-        });
-        // Remove this once closure_lifetime_binder is stable
-        fn bind_lifetime<F: FnMut(StorageType, OwningPtr<'_>)>(func: F) -> F {
-            func
-        }
+        let mut writer = BundleComponentWriter {
+            bundle_info: self,
+            table,
+            sparse_sets,
+            archetype_after_insert: bundle_component_status.archetype_after_insert(),
+            entity,
+            table_row,
+            change_tick,
+            insert_mode,
+            caller,
+            bundle_component: 0,
+        };
         // SAFETY:
         // - storage type correct per precondition
         // - `apply_effect` called if required per precondition
-        unsafe { T::get_components(bundle, &mut write_component) };
+        unsafe { T::get_components(bundle, &mut writer.write_each()) };
+        let BundleComponentWriter {
+            table, sparse_sets, ..
+        } = writer;
 
         for required_component in required_components {
             // SAFETY: we're in write_components
