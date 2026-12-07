@@ -2,11 +2,12 @@ use crate::{
     ComputedUiRenderTargetInfo, ContentSize, Measure, MeasureArgs, Node, NodeMeasure, ResolvedAxis,
     VisualBox,
 };
-use bevy_asset::{AsAssetId, AssetId, Assets, Handle};
+use bevy_asset::{AsAssetId, AssetEvent, AssetId, Assets, Handle};
 use bevy_color::Color;
 use bevy_ecs::prelude::*;
 use bevy_image::{prelude::*, TRANSPARENT_IMAGE_HANDLE};
 use bevy_math::{Rect, UVec2, Vec2};
+use bevy_platform::collections::HashSet;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_sprite::TextureSlicer;
 use taffy::{MaybeMath, ResolveOrZero};
@@ -388,16 +389,28 @@ type UpdateImageChangedFilter = (
 pub fn update_image_content_size_system(
     textures: Res<Assets<Image>>,
     atlases: Res<Assets<TextureAtlasLayout>>,
+    mut image_events: MessageReader<AssetEvent<Image>>,
+    mut atlas_events: MessageReader<AssetEvent<TextureAtlasLayout>>,
+    mut tracked_ui_images: Local<HashSet<AssetId<Image>>>,
     mut queries: ParamSet<(
         Query<UpdateImageQueryData, UpdateImageFilter>,
         Query<UpdateImageQueryData, UpdateImageChangedFilter>,
     )>,
-    mut any_unloaded_image: Local<bool>,
 ) {
-    let full_scan = textures.is_changed() || atlases.is_changed() || *any_unloaded_image;
-    if full_scan {
-        *any_unloaded_image = false;
+    let mut ui_image_asset_changed = false;
+    for event in image_events.read() {
+        let id = match *event {
+            AssetEvent::Added { id }
+            | AssetEvent::Modified { id }
+            | AssetEvent::LoadedWithDependencies { id } => id,
+            AssetEvent::Removed { .. } | AssetEvent::Unused { .. } => continue,
+        };
+        if tracked_ui_images.contains(&id) {
+            ui_image_asset_changed = true;
+        }
     }
+    let atlas_asset_changed = atlas_events.read().next().is_some();
+    let full_scan = ui_image_asset_changed || atlas_asset_changed;
 
     let mut process = |(mut content_size, image, mut image_size, computed_target): (
         Mut<'_, ContentSize>,
@@ -414,6 +427,8 @@ pub fn update_image_content_size_system(
             }
             return;
         }
+
+        tracked_ui_images.insert(image.image.id());
 
         if let Some(size) =
             image
@@ -437,8 +452,6 @@ pub fn update_image_content_size_system(
                     visual_box: image.visual_box,
                 }));
             }
-        } else {
-            *any_unloaded_image = true;
         }
     };
 
