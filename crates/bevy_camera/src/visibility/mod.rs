@@ -32,7 +32,7 @@ mod render_layers;
 
 use core::any::TypeId;
 
-use bevy_ecs::entity::EntityHashMap;
+use bevy_ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::world::DeferredWorld;
 use bevy_mesh::skinning::{
@@ -497,6 +497,7 @@ impl Plugin for VisibilityPlugin {
         use VisibilitySystems::*;
 
         app.add_plugins(ValidateParentHasComponentPlugin::<InheritedVisibility>::default())
+            .init_resource::<TrackedVisibleEntities>()
             .register_required_components::<Mesh3d, Visibility>()
             .register_required_components::<Mesh3d, VisibilityClass>()
             .register_required_components::<Mesh2d, Visibility>()
@@ -728,12 +729,49 @@ fn propagate_recursive(
     Ok(())
 }
 
+/// Entities whose [`ViewVisibility`] was visible in the previous frame so
+/// `reset_view_visibility` and `mark_newly_hidden_entities_invisible` only touch
+/// previously visible or newly changed entities instead of scanning all UI nodes
+/// and hidden entities every frame.
+#[derive(Resource, Default)]
+struct TrackedVisibleEntities {
+    entities: Vec<Entity>,
+    set: EntityHashSet,
+}
+
 /// Track entities that were visible last frame, used to granularly update
-/// [`ViewVisibility`] this frame without spurious `Change` detecation.
-fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoCpuCulling>>) {
-    reset_query.par_iter_mut().for_each(|mut view_visibility| {
-        view_visibility.bypass_change_detection().update();
-    });
+/// [`ViewVisibility`] this frame without spurious `Change` detection.
+fn reset_view_visibility(
+    mut tracked: ResMut<TrackedVisibleEntities>,
+    mut queries: ParamSet<(
+        Query<&mut ViewVisibility, Without<NoCpuCulling>>,
+        Query<(Entity, &mut ViewVisibility), (Changed<ViewVisibility>, Without<NoCpuCulling>)>,
+    )>,
+    mut removed_no_cpu_culling: RemovedComponents<NoCpuCulling>,
+) {
+    {
+        let mut reset_query = queries.p0();
+        for &entity in &tracked.entities {
+            if let Ok(mut view_visibility) = reset_query.get_mut(entity) {
+                view_visibility.bypass_change_detection().update();
+            }
+        }
+        for entity in removed_no_cpu_culling.read() {
+            if let Ok(mut view_visibility) = reset_query.get_mut(entity)
+                && view_visibility.get()
+                && tracked.set.insert(entity)
+            {
+                tracked.entities.push(entity);
+                view_visibility.bypass_change_detection().update();
+            }
+        }
+    }
+    for (entity, mut view_visibility) in &mut queries.p1() {
+        if view_visibility.get() && tracked.set.insert(entity) {
+            tracked.entities.push(entity);
+            view_visibility.bypass_change_detection().update();
+        }
+    }
 }
 
 /// System updating the visibility of entities, other than those that have opted
@@ -746,7 +784,7 @@ fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoC
 /// To ensure that an entity is checked for visibility, make sure that it has a
 /// [`VisibilityClass`] component and that that component is nonempty.
 pub fn check_visibility_cpu_culling(
-    mut thread_queues: Local<Parallel<TypeIdHashMap<Vec<Entity>>>>,
+    mut thread_queues: Local<Parallel<(TypeIdHashMap<Vec<Entity>>, Option<TypeId>, Vec<Entity>)>>,
     mut view_query: Query<(
         Entity,
         &mut VisibleEntities,
@@ -768,7 +806,10 @@ pub fn check_visibility_cpu_culling(
             Has<NoFrustumCulling>,
             Has<VisibilityRange>,
         ),
-        Without<NoCpuCulling>,
+        (
+            Without<NoCpuCulling>,
+            Or<(With<VisibilityClass>, With<Aabb>, With<Sphere>)>,
+        ),
     >,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
 ) {
@@ -850,9 +891,16 @@ pub fn check_visibility_cpu_culling(
                 // allows view visibility to be set for entities without a renderable component, but
                 // still need to render gizmos.
                 if let Some(visibility_class) = visibility_class {
-                    // Add the entity to the queue for all visibility classes the entity is in.
-                    for visibility_class_id in visibility_class.iter() {
-                        queue.entry(*visibility_class_id).or_default().push(entity);
+                    let (ref mut map, ref mut fast_class, ref mut fast_vec) = **queue;
+                    for &visibility_class_id in visibility_class.iter() {
+                        if *fast_class == Some(visibility_class_id) {
+                            fast_vec.push(entity);
+                        } else if fast_class.is_none() {
+                            *fast_class = Some(visibility_class_id);
+                            fast_vec.push(entity);
+                        } else {
+                            map.entry(visibility_class_id).or_default().push(entity);
+                        }
                     }
                 }
             },
@@ -861,7 +909,12 @@ pub fn check_visibility_cpu_culling(
         visible_entities.clear_all();
 
         // Drain all the thread queues into the `visible_entities` list.
-        for class_queues in thread_queues.iter_mut() {
+        for (class_queues, fast_class, fast_vec) in thread_queues.iter_mut() {
+            if let Some(class) = *fast_class
+                && !fast_vec.is_empty()
+            {
+                visible_entities.get_mut(class).append(fast_vec);
+            }
             for (class, entities) in class_queues {
                 visible_entities.get_mut(*class).append(entities);
             }
@@ -906,15 +959,40 @@ pub fn check_visibility_gpu_culling(
 /// marked as visible this frame and marks them as hidden by setting the [`ViewVisibility`]. This
 /// process is needed to ensure we only trigger change detection on [`ViewVisibility`] when needed.
 fn mark_newly_hidden_entities_invisible(
-    mut view_visibilities: Query<&mut ViewVisibility, Without<NoCpuCulling>>,
+    mut tracked: ResMut<TrackedVisibleEntities>,
+    mut queries: ParamSet<(
+        Query<&mut ViewVisibility, Without<NoCpuCulling>>,
+        Query<(Entity, &ViewVisibility), (Changed<ViewVisibility>, Without<NoCpuCulling>)>,
+    )>,
 ) {
-    view_visibilities
-        .par_iter_mut()
-        .for_each(|mut view_visibility| {
-            if view_visibility.as_ref().was_visible_now_hidden() {
-                *view_visibility = ViewVisibility::HIDDEN;
+    {
+        let mut view_visibilities = queries.p0();
+        let mut index = 0;
+        while index < tracked.entities.len() {
+            let entity = tracked.entities[index];
+            let keep = if let Ok(mut view_visibility) = view_visibilities.get_mut(entity) {
+                if view_visibility.as_ref().was_visible_now_hidden() {
+                    *view_visibility = ViewVisibility::HIDDEN;
+                    false
+                } else {
+                    view_visibility.get()
+                }
+            } else {
+                false
+            };
+            if keep {
+                index += 1;
+            } else {
+                tracked.entities.swap_remove(index);
+                tracked.set.remove(&entity);
             }
-        });
+        }
+    }
+    for (entity, view_visibility) in &queries.p1() {
+        if view_visibility.get() && tracked.set.insert(entity) {
+            tracked.entities.push(entity);
+        }
+    }
 }
 
 /// A generic component add hook that automatically adds the appropriate
