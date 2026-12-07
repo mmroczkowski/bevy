@@ -56,6 +56,7 @@ use crate::{
     primitives::{Aabb, Frustum, MeshAabb, Sphere},
     Projection,
 };
+use bevy_math::Vec3A;
 use bevy_mesh::{mark_3d_meshes_as_changed_if_their_assets_changed, Mesh, Mesh2d, Mesh3d};
 
 /// Use this component to opt-out of the built-in CPU frustum culling, see
@@ -527,7 +528,12 @@ impl Plugin for VisibilityPlugin {
                     (calculate_bounds, update_skinned_mesh_bounds)
                         .chain()
                         .in_set(CalculateBounds),
-                    (visibility_propagate_system, reset_view_visibility)
+                    (
+                        visibility_propagate_system,
+                        decide_cpu_culling_this_frame.run_if(resource_exists::<CpuCullingThrottle>),
+                        reset_view_visibility,
+                    )
+                        .chain()
                         .in_set(VisibilityPropagate),
                     (check_visibility_cpu_culling, check_visibility_gpu_culling)
                         .in_set(CheckVisibility),
@@ -804,6 +810,132 @@ fn propagate_recursive(
     Ok(())
 }
 
+/// Optional resource that throttles CPU frustum and shadow culling to every `interval` frames,
+/// padding frustum side planes by `frustum_padding` world units and forcing an immediate cull on
+/// camera jumps/teleports or visibility/membership changes.
+#[derive(Resource, Clone, Debug)]
+pub struct CpuCullingThrottle {
+    pub interval: u32,
+    pub frustum_padding: f32,
+    pub camera_jump_distance: f32,
+    pub camera_jump_cos_angle: f32,
+    frame_counter: u32,
+    cull_this_frame: bool,
+    last_camera_poses: EntityHashMap<(Vec3A, Vec3A)>,
+}
+
+impl CpuCullingThrottle {
+    pub fn new(
+        interval: u32,
+        frustum_padding: f32,
+        camera_jump_distance: f32,
+        camera_jump_angle_radians: f32,
+    ) -> Self {
+        Self {
+            interval: interval.max(1),
+            frustum_padding: frustum_padding.max(0.0),
+            camera_jump_distance: camera_jump_distance.max(0.0),
+            camera_jump_cos_angle: camera_jump_angle_radians.cos(),
+            frame_counter: 0,
+            cull_this_frame: true,
+            last_camera_poses: EntityHashMap::default(),
+        }
+    }
+
+    #[inline]
+    pub fn should_cull(&self) -> bool {
+        self.cull_this_frame
+    }
+
+    #[inline]
+    pub fn frustum_padding(&self) -> f32 {
+        if self.interval > 1 {
+            self.frustum_padding
+        } else {
+            0.0
+        }
+    }
+}
+
+fn decide_cpu_culling_this_frame(
+    mut throttle: ResMut<CpuCullingThrottle>,
+    active_cameras: Query<(Entity, &Camera, &GlobalTransform)>,
+    changed_cameras: Query<(), Or<(Added<Camera>, Changed<Camera>, Changed<Projection>)>>,
+    changed_visibility: Query<
+        (),
+        Or<(
+            Changed<InheritedVisibility>,
+            Added<ViewVisibility>,
+            Added<Aabb>,
+            Added<VisibilityClass>,
+            Changed<RenderLayers>,
+            Changed<VisibilityRange>,
+            Changed<NoFrustumCulling>,
+        )>,
+    >,
+    mut removed_view_visibility: RemovedComponents<ViewVisibility>,
+    mut removed_no_cpu_culling: RemovedComponents<NoCpuCulling>,
+) {
+    let any_removed =
+        removed_view_visibility.read().count() > 0 || removed_no_cpu_culling.read().count() > 0;
+    let interval = throttle.interval.max(1);
+    let jump_dist_sq = throttle.camera_jump_distance * throttle.camera_jump_distance;
+    let jump_cos = throttle.camera_jump_cos_angle;
+
+    let mut must_cull = throttle.frame_counter == 0
+        || throttle.frame_counter % interval == 0
+        || any_removed
+        || !changed_cameras.is_empty()
+        || !changed_visibility.is_empty();
+
+    if !must_cull {
+        let mut active_count = 0usize;
+        for (entity, camera, transform) in &active_cameras {
+            if !camera.is_active {
+                continue;
+            }
+            active_count += 1;
+            let pos = transform.translation_vec3a();
+            let forward = Vec3A::from(transform.forward().as_vec3());
+            match throttle.last_camera_poses.get(&entity) {
+                Some(&(prev_pos, prev_forward)) => {
+                    if pos.distance_squared(prev_pos) > jump_dist_sq
+                        || forward.dot(prev_forward) < jump_cos
+                    {
+                        must_cull = true;
+                        break;
+                    }
+                }
+                None => {
+                    must_cull = true;
+                    break;
+                }
+            }
+        }
+        if active_count != throttle.last_camera_poses.len() {
+            must_cull = true;
+        }
+    }
+
+    throttle.cull_this_frame = must_cull;
+    throttle.frame_counter = throttle.frame_counter.wrapping_add(1);
+
+    if must_cull {
+        throttle.last_camera_poses.clear();
+        for (entity, camera, transform) in &active_cameras {
+            if camera.is_active {
+                throttle.last_camera_poses.insert(
+                    entity,
+                    (
+                        transform.translation_vec3a(),
+                        Vec3A::from(transform.forward().as_vec3()),
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// Entities whose [`ViewVisibility`] was visible in the previous frame so
 /// `reset_view_visibility` and `mark_newly_hidden_entities_invisible` only touch
 /// previously visible or newly changed entities instead of scanning all UI nodes
@@ -817,6 +949,7 @@ struct TrackedVisibleEntities {
 /// Track entities that were visible last frame, used to granularly update
 /// [`ViewVisibility`] this frame without spurious `Change` detection.
 fn reset_view_visibility(
+    throttle: Option<Res<CpuCullingThrottle>>,
     mut tracked: ResMut<TrackedVisibleEntities>,
     mut queries: ParamSet<(
         Query<&mut ViewVisibility, Without<NoCpuCulling>>,
@@ -824,6 +957,9 @@ fn reset_view_visibility(
     )>,
     mut removed_no_cpu_culling: RemovedComponents<NoCpuCulling>,
 ) {
+    if throttle.as_deref().is_some_and(|t| !t.should_cull()) {
+        return;
+    }
     {
         let mut reset_query = queries.p0();
         for &entity in &tracked.entities {
@@ -859,6 +995,7 @@ fn reset_view_visibility(
 /// To ensure that an entity is checked for visibility, make sure that it has a
 /// [`VisibilityClass`] component and that that component is nonempty.
 pub fn check_visibility_cpu_culling(
+    throttle: Option<Res<CpuCullingThrottle>>,
     mut thread_queues: Local<Parallel<(TypeIdHashMap<Vec<Entity>>, Option<TypeId>, Vec<Entity>)>>,
     mut view_query: Query<(
         Entity,
@@ -888,6 +1025,11 @@ pub fn check_visibility_cpu_culling(
     >,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
 ) {
+    let frustum_padding = match throttle.as_deref() {
+        Some(t) if !t.should_cull() => return,
+        Some(t) => t.frustum_padding(),
+        None => 0.0,
+    };
     let visible_entity_ranges = visible_entity_ranges.as_deref();
 
     for (view, mut visible_entities, frustum, maybe_view_mask, camera, no_cpu_culling_camera) in
@@ -896,6 +1038,13 @@ pub fn check_visibility_cpu_culling(
         if !camera.is_active {
             continue;
         }
+
+        let effective_frustum = if frustum_padding > 0.0 {
+            frustum.padded_sides(frustum_padding)
+        } else {
+            *frustum
+        };
+        let frustum = &effective_frustum;
 
         let view_mask = maybe_view_mask.unwrap_or_default();
 
@@ -1034,12 +1183,16 @@ pub fn check_visibility_gpu_culling(
 /// marked as visible this frame and marks them as hidden by setting the [`ViewVisibility`]. This
 /// process is needed to ensure we only trigger change detection on [`ViewVisibility`] when needed.
 fn mark_newly_hidden_entities_invisible(
+    throttle: Option<Res<CpuCullingThrottle>>,
     mut tracked: ResMut<TrackedVisibleEntities>,
     mut queries: ParamSet<(
         Query<&mut ViewVisibility, Without<NoCpuCulling>>,
         Query<(Entity, &ViewVisibility), (Changed<ViewVisibility>, Without<NoCpuCulling>)>,
     )>,
 ) {
+    if throttle.as_deref().is_some_and(|t| !t.should_cull()) {
+        return;
+    }
     {
         let mut view_visibilities = queries.p0();
         let mut index = 0;
@@ -1598,5 +1751,78 @@ mod test {
                 "Frame 5: should NOT be changed"
             );
         }
+    }
+
+    #[test]
+    fn cpu_culling_throttle_skips_steady_frames_and_culls_on_jump_or_visibility_change() {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy_asset::AssetPlugin::default(),
+            bevy_mesh::MeshPlugin,
+            bevy_transform::TransformPlugin,
+            VisibilityPlugin,
+        ));
+        app.insert_resource(CpuCullingThrottle::new(4, 2.0, 0.5, 10.0_f32.to_radians()));
+
+        let cam = app
+            .world_mut()
+            .spawn((
+                Camera::default(),
+                Frustum::default(),
+                VisibleEntities::default(),
+                bevy_transform::components::Transform::IDENTITY,
+                GlobalTransform::IDENTITY,
+            ))
+            .id();
+        let ent = app
+            .world_mut()
+            .spawn((
+                Visibility::Visible,
+                InheritedVisibility::VISIBLE,
+                ViewVisibility::HIDDEN,
+                Aabb::from_min_max(bevy_math::Vec3::splat(-0.5), bevy_math::Vec3::splat(0.5)),
+                bevy_transform::components::Transform::IDENTITY,
+                GlobalTransform::IDENTITY,
+            ))
+            .id();
+
+        // Frame 0: always culls.
+        app.update();
+        assert!(app.world().resource::<CpuCullingThrottle>().should_cull());
+
+        // Frame 1: steady -> skipped.
+        app.update();
+        assert!(!app.world().resource::<CpuCullingThrottle>().should_cull());
+
+        // Frame 2: small camera move (0.1 m) -> still skipped.
+        app.world_mut()
+            .entity_mut(cam)
+            .get_mut::<bevy_transform::components::Transform>()
+            .unwrap()
+            .translation
+            .x = 0.1;
+        app.update();
+        assert!(!app.world().resource::<CpuCullingThrottle>().should_cull());
+
+        // Frame 3: camera jump (> 0.5 m) -> immediate cull.
+        app.world_mut()
+            .entity_mut(cam)
+            .get_mut::<bevy_transform::components::Transform>()
+            .unwrap()
+            .translation
+            .x = 2.0;
+        app.update();
+        assert!(app.world().resource::<CpuCullingThrottle>().should_cull());
+
+        // Frame 4 (counter 4 % 4 == 0): scheduled cull.
+        app.update();
+        assert!(app.world().resource::<CpuCullingThrottle>().should_cull());
+
+        // Frame 5: visibility change -> immediate cull.
+        app.world_mut().entity_mut(ent).insert(Visibility::Hidden);
+        app.update();
+        assert!(app.world().resource::<CpuCullingThrottle>().should_cull());
+        assert!(!app.world().entity(ent).get::<ViewVisibility>().unwrap().get());
     }
 }

@@ -9,9 +9,9 @@ use bevy_asset::{AssetApp, AssetEventSystems};
 use bevy_camera::{
     primitives::{Aabb, CascadesFrusta, CubemapFrusta, Frustum, Sphere},
     visibility::{
-        CascadesVisibleEntities, CubemapVisibleEntities, InheritedVisibility, NoCpuCulling,
-        NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange, VisibilitySystems,
-        VisibleEntities, VisibleEntityRanges, VisibleMeshEntities,
+        CascadesVisibleEntities, CpuCullingThrottle, CubemapVisibleEntities, InheritedVisibility,
+        NoCpuCulling, NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange,
+        VisibilitySystems, VisibleEntities, VisibleEntityRanges, VisibleMeshEntities,
     },
     Camera, Camera3d, CameraUpdateSystems, RenderTarget, ShadowLodOrigin,
 };
@@ -341,6 +341,7 @@ pub enum SimulationLightSystems {
 /// This only processes entities without [`NoCpuCulling`]. Entities with
 /// [`NoCpuCulling`] receive no view-specific processing in the main world.
 pub fn check_dir_light_mesh_visibility(
+    throttle: Option<Res<CpuCullingThrottle>>,
     mut commands: Commands,
     mut directional_lights: Query<
         (
@@ -351,6 +352,14 @@ pub fn check_dir_light_mesh_visibility(
             &ViewVisibility,
         ),
         Without<SpotLight>,
+    >,
+    changed_dir_lights: Query<
+        (),
+        (
+            With<DirectionalLight>,
+            Without<SpotLight>,
+            Or<(Added<DirectionalLight>, Changed<DirectionalLight>)>,
+        ),
     >,
     visible_entity_query: Query<
         (
@@ -374,6 +383,11 @@ pub fn check_dir_light_mesh_visibility(
     mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
     shadow_caster_view_visibilities: Local<ShadowCasterViewVisibilities>,
 ) {
+    let frustum_padding = match throttle.as_deref() {
+        Some(t) if !t.should_cull() && changed_dir_lights.is_empty() => return,
+        Some(t) => t.frustum_padding(),
+        None => 0.0,
+    };
     let visible_entity_ranges = visible_entity_ranges.as_deref();
 
     for (directional_light, frusta, mut visible_entities, maybe_view_mask, light_view_visibility) in
@@ -408,17 +422,30 @@ pub fn check_dir_light_mesh_visibility(
         let view_mask = maybe_view_mask.unwrap_or_default();
 
         for (view, view_frusta) in &frusta.frusta {
+            let padded_frusta: SmallVec<[Frustum; 4]> = if frustum_padding > 0.0 {
+                view_frusta
+                    .iter()
+                    .map(|f| f.padded_sides(frustum_padding))
+                    .collect()
+            } else {
+                SmallVec::new()
+            };
+            let effective_frusta: &[Frustum] = if frustum_padding > 0.0 {
+                &padded_frusta
+            } else {
+                view_frusta.as_slice()
+            };
             // Resize any per-thread buffer left at a stale state from a prior frame.
             // Threads receiving no work this frame won't run the `init` closure from `par_iter`, and without this
             // their buffer might be indexed out-of-bounds during collection if the number of cascades has increased.
             for thread_queue in view_visible_entities_queue.iter_mut() {
-                thread_queue.resize(view_frusta.len(), Vec::default());
+                thread_queue.resize(effective_frusta.len(), Vec::default());
             }
 
             visible_entity_query.par_iter().for_each_init(
                 || {
                     let mut entities = view_visible_entities_queue.borrow_local_mut();
-                    entities.resize(view_frusta.len(), Vec::default());
+                    entities.resize(effective_frusta.len(), Vec::default());
                     (defer_visible_entities_queue.borrow_local_mut(), entities)
                 },
                 |(defer_visible_entities_local_queue, view_visible_entities_local_queue),
@@ -451,7 +478,7 @@ pub fn check_dir_light_mesh_visibility(
 
                     if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
                         let mut visible = false;
-                        for (frustum, frustum_visible_entities) in view_frusta
+                        for (frustum, frustum_visible_entities) in effective_frusta
                             .iter()
                             .zip(view_visible_entities_local_queue.iter_mut())
                         {
@@ -528,6 +555,7 @@ pub struct ShadowCasterViewVisibilities(
 /// This only processes entities without [`NoCpuCulling`]. Entities with
 /// [`NoCpuCulling`] receive no view-specific processing in the main world.
 pub fn check_point_light_mesh_visibility(
+    throttle: Option<Res<CpuCullingThrottle>>,
     visible_point_lights: Query<&VisibleEntities>,
     mut point_lights: Query<(
         &PointLight,
@@ -570,6 +598,9 @@ pub fn check_point_light_mesh_visibility(
     mut checked_lights: Local<EntityHashSet>,
 ) {
     checked_lights.clear();
+    if throttle.as_deref().is_some_and(|t| !t.should_cull()) {
+        return;
+    }
 
     let shadow_lod_origin = get_shadow_lod_origin(
         camera_query.transmute_lens_filtered(),

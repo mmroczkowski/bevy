@@ -247,6 +247,18 @@ impl Sphere {
 pub struct Frustum(pub ViewFrustum);
 
 impl Frustum {
+    /// Returns a copy of this frustum with the four side planes pushed outward by `padding`
+    /// world units, leaving near and far planes unchanged.
+    #[inline]
+    pub fn padded_sides(&self, padding: f32) -> Self {
+        let mut padded = *self;
+        for half_space in &mut padded.half_spaces[..4] {
+            let nd = half_space.normal_d();
+            *half_space = HalfSpace::new(nd.truncate().extend(nd.w + padding));
+        }
+        padded
+    }
+
     /// Checks if a sphere intersects the frustum.
     #[inline]
     pub fn intersects_sphere(&self, sphere: &Sphere, intersect_far: bool) -> bool {
