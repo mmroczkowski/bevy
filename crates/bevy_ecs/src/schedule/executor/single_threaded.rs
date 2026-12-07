@@ -57,12 +57,14 @@ impl SystemExecutor for SingleThreadedExecutor {
         _skip_systems: Option<&FixedBitSet>,
         error_handler: ErrorHandler,
     ) {
+        let mut any_skipped = false;
         // If stepping is enabled, make sure we skip those systems that should
         // not be run.
         #[cfg(feature = "bevy_debug_stepping")]
         if let Some(skipped_systems) = _skip_systems {
             // mark skipped systems as completed
             self.completed_systems |= skipped_systems;
+            any_skipped = true;
         }
 
         #[cfg(feature = "hotpatching")]
@@ -79,7 +81,7 @@ impl SystemExecutor for SingleThreadedExecutor {
             #[cfg(feature = "trace")]
             let should_run_span = info_span!("check_conditions", name = name.to_string()).entered();
 
-            let mut should_run = !self.completed_systems.contains(system_index);
+            let mut should_run = !any_skipped || !self.completed_systems.contains(system_index);
             for set_idx in schedule.sets_with_conditions_of_systems[system_index].ones() {
                 if self.evaluated_sets.contains(set_idx) {
                     continue;
@@ -97,6 +99,7 @@ impl SystemExecutor for SingleThreadedExecutor {
                 if !set_conditions_met {
                     self.completed_systems
                         .union_with(&schedule.systems_in_sets_with_conditions[set_idx]);
+                    any_skipped = true;
                 }
 
                 should_run &= set_conditions_met;
@@ -104,15 +107,17 @@ impl SystemExecutor for SingleThreadedExecutor {
             }
 
             // evaluate system's conditions
-            let system_conditions_met = evaluate_and_fold_conditions(
-                &mut schedule.system_conditions[system_index],
-                world,
-                error_handler,
-                system,
-                false,
-            );
-
-            should_run &= system_conditions_met;
+            let sys_conditions = &mut schedule.system_conditions[system_index];
+            if !sys_conditions.is_empty() {
+                let system_conditions_met = evaluate_and_fold_conditions(
+                    sys_conditions,
+                    world,
+                    error_handler,
+                    system,
+                    false,
+                );
+                should_run &= system_conditions_met;
+            }
 
             #[cfg(feature = "trace")]
             should_run_span.exit();
@@ -121,9 +126,6 @@ impl SystemExecutor for SingleThreadedExecutor {
             if hotpatch_tick.is_newer_than(system.get_last_run(), world.change_tick()) {
                 system.refresh_hotpatch();
             }
-
-            // system has either been skipped or will run
-            self.completed_systems.insert(system_index);
 
             if !should_run {
                 continue;
@@ -159,14 +161,18 @@ impl SystemExecutor for SingleThreadedExecutor {
                 (f)(system);
             }
 
-            self.unapplied_systems.insert(system_index);
+            if system.has_deferred() {
+                self.unapplied_systems.insert(system_index);
+            }
         }
 
         if self.apply_final_deferred {
             self.apply_deferred(schedule, world, error_handler);
         }
         self.evaluated_sets.clear();
-        self.completed_systems.clear();
+        if any_skipped {
+            self.completed_systems.clear();
+        }
     }
 
     fn set_apply_final_deferred(&mut self, apply_final_deferred: bool) {
@@ -193,6 +199,9 @@ impl SingleThreadedExecutor {
         world: &mut World,
         error_handler: ErrorHandler,
     ) {
+        if self.unapplied_systems.is_clear() {
+            return;
+        }
         for system_index in self.unapplied_systems.ones() {
             let system = &mut schedule.systems[system_index].system;
             #[cfg(not(feature = "std"))]

@@ -140,7 +140,8 @@ impl Default for FocusPolicy {
 #[derive(Default)]
 pub struct State {
     entities_to_reset: SmallVec<[Entity; 1]>,
-    last_cursor_positions: EntityHashMap<Vec2>,
+    last_cursor_positions: SmallVec<[(Entity, Vec2); 2]>,
+    cursor_scratch: SmallVec<[(Entity, Vec2); 2]>,
     has_initialized: bool,
 }
 
@@ -207,39 +208,40 @@ pub fn ui_focus_system(
     let mouse_clicked =
         mouse_button_input.just_pressed(MouseButton::Left) || touches_input.any_just_pressed();
 
-    let camera_cursor_positions: EntityHashMap<Vec2> = camera_query
-        .iter()
-        .filter_map(|(entity, camera, render_target)| {
-            // Interactions are only supported for cameras rendering to a window.
-            let Some(NormalizedRenderTarget::Window(window_ref)) =
-                render_target.normalize(primary_window)
-            else {
-                return None;
-            };
-            let window = windows.get(window_ref.entity()).ok()?;
+    state.cursor_scratch.clear();
+    for (entity, camera, render_target) in &camera_query {
+        // Interactions are only supported for cameras rendering to a window.
+        let Some(NormalizedRenderTarget::Window(window_ref)) =
+            render_target.normalize(primary_window)
+        else {
+            continue;
+        };
+        let Ok(window) = windows.get(window_ref.entity()) else {
+            continue;
+        };
 
-            let viewport_position = camera
-                .physical_viewport_rect()
-                .map(|rect| rect.min.as_vec2())
-                .unwrap_or_default();
-            window
-                .physical_cursor_position()
-                .or_else(|| {
-                    touches_input
-                        .first_pressed_position()
-                        .map(|pos| pos * window.scale_factor())
-                })
-                .map(|cursor_position| (entity, cursor_position - viewport_position))
-        })
-        .collect();
+        let viewport_position = camera
+            .physical_viewport_rect()
+            .map(|rect| rect.min.as_vec2())
+            .unwrap_or_default();
+        if let Some(cursor_position) = window.physical_cursor_position().or_else(|| {
+            touches_input
+                .first_pressed_position()
+                .map(|pos| pos * window.scale_factor())
+        }) {
+            state
+                .cursor_scratch
+                .push((entity, cursor_position - viewport_position));
+        }
+    }
 
-    let cursors_changed = camera_cursor_positions != state.last_cursor_positions;
+    let cursors_changed = state.cursor_scratch != state.last_cursor_positions;
     if state.has_initialized
         && state.entities_to_reset.is_empty()
         && !mouse_released
         && !mouse_clicked
         && !cursors_changed
-        && ((camera_cursor_positions.is_empty() && node_queries.p1().is_empty())
+        && ((state.cursor_scratch.is_empty() && node_queries.p1().is_empty())
             || (!ui_stack.is_changed()
                 && !any_removed
                 && changed_nodes.is_empty()
@@ -249,13 +251,15 @@ pub fn ui_focus_system(
     }
 
     state.has_initialized = true;
-    state.last_cursor_positions = camera_cursor_positions;
     let State {
         ref mut entities_to_reset,
-        ref last_cursor_positions,
+        ref mut last_cursor_positions,
+        ref mut cursor_scratch,
         ..
     } = *state;
-    let camera_cursor_positions = last_cursor_positions;
+    core::mem::swap(last_cursor_positions, cursor_scratch);
+    let camera_cursor_positions: EntityHashMap<Vec2> =
+        last_cursor_positions.iter().copied().collect();
     let mut node_query = node_queries.p0();
 
     // reset entities that were both clicked and released in the last frame
