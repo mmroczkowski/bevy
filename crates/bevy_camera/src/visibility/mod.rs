@@ -597,15 +597,37 @@ pub fn calculate_bounds(
 fn update_skinned_mesh_bounds(
     inverse_bindposes_assets: Res<Assets<SkinnedMeshInverseBindposes>>,
     mesh_assets: Res<Assets<Mesh>>,
-    mut mesh_entities: Query<
-        (&mut Aabb, &Mesh3d, &SkinnedMesh, Option<&GlobalTransform>),
-        With<DynamicSkinnedMeshBounds>,
-    >,
+    changed_global_transforms: Query<(), Changed<GlobalTransform>>,
+    mut mesh_entities: ParamSet<(
+        Query<
+            (
+                &mut Aabb,
+                Ref<Mesh3d>,
+                Ref<SkinnedMesh>,
+                Option<Ref<GlobalTransform>>,
+                Ref<DynamicSkinnedMeshBounds>,
+            ),
+            With<DynamicSkinnedMeshBounds>,
+        >,
+        Query<
+            (&mut Aabb, &Mesh3d, &SkinnedMesh, Option<&GlobalTransform>),
+            (
+                With<DynamicSkinnedMeshBounds>,
+                Or<(
+                    Changed<Mesh3d>,
+                    Changed<SkinnedMesh>,
+                    Added<DynamicSkinnedMeshBounds>,
+                    Added<Aabb>,
+                )>,
+            ),
+        >,
+    )>,
     joint_entities: Query<&GlobalTransform>,
+    mut skeleton_dirty: Local<EntityHashMap<(usize, bool)>>,
 ) {
-    mesh_entities
-        .par_iter_mut()
-        .for_each(|(mut aabb, mesh, skinned_mesh, world_from_entity)| {
+    let assets_changed = mesh_assets.is_changed() || inverse_bindposes_assets.is_changed();
+    if !assets_changed && changed_global_transforms.is_empty() {
+        for (mut aabb, mesh, skinned_mesh, world_from_entity) in &mut mesh_entities.p1() {
             if let Some(inverse_bindposes_asset) =
                 inverse_bindposes_assets.get(&skinned_mesh.inverse_bindposes)
                 && let Some(mesh_asset) = mesh_assets.get(mesh)
@@ -617,9 +639,62 @@ fn update_skinned_mesh_bounds(
                     world_from_entity,
                 )
             {
-                *aabb = skinned_aabb.into();
+                aabb.set_if_neq(skinned_aabb.into());
             }
-        });
+        }
+        return;
+    }
+
+    skeleton_dirty.clear();
+    for (mut aabb, mesh, skinned_mesh, world_from_entity, bounds_marker) in &mut mesh_entities.p0()
+    {
+        let entity_dirty = assets_changed
+            || mesh.is_changed()
+            || skinned_mesh.is_changed()
+            || bounds_marker.is_added()
+            || aabb.is_added()
+            || world_from_entity
+                .as_ref()
+                .is_some_and(DetectChanges::is_changed);
+
+        let any_joint_changed = if entity_dirty {
+            true
+        } else if let Some(&first_joint) = skinned_mesh.joints.first() {
+            let joints_len = skinned_mesh.joints.len();
+            if let Some(&(cached_len, cached_dirty)) = skeleton_dirty.get(&first_joint)
+                && cached_len == joints_len
+            {
+                cached_dirty
+            } else {
+                let dirty = skinned_mesh
+                    .joints
+                    .iter()
+                    .any(|&joint| changed_global_transforms.contains(joint));
+                skeleton_dirty.insert(first_joint, (joints_len, dirty));
+                dirty
+            }
+        } else {
+            false
+        };
+
+        if !any_joint_changed {
+            continue;
+        }
+
+        if let Some(inverse_bindposes_asset) =
+            inverse_bindposes_assets.get(&skinned_mesh.inverse_bindposes)
+            && let Some(mesh_asset) = mesh_assets.get(&*mesh)
+            && let Ok(skinned_aabb) = entity_aabb_from_skinned_mesh_bounds(
+                &joint_entities,
+                mesh_asset,
+                &skinned_mesh,
+                inverse_bindposes_asset,
+                world_from_entity.as_deref(),
+            )
+        {
+            aabb.set_if_neq(skinned_aabb.into());
+        }
+    }
 }
 
 /// Updates [`Frustum`].

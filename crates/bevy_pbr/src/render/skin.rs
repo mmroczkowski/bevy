@@ -1,10 +1,11 @@
 use core::mem::{self, size_of};
 
-use bevy_asset::{prelude::AssetChanged, Assets};
+use bevy_asset::{prelude::AssetChanged, AssetId, Assets};
 use bevy_camera::visibility::ViewVisibility;
 use bevy_ecs::prelude::*;
 use bevy_math::Mat4;
 use bevy_mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
+use bevy_platform::collections::HashMap;
 use bevy_render::render_resource::{Buffer, BufferDescriptor};
 use bevy_render::settings::WgpuLimits;
 use bevy_render::sync_world::{MainEntity, MainEntityHashMap};
@@ -286,6 +287,9 @@ pub fn extract_skins(
     changed_transforms: Extract<Query<(Entity, &GlobalTransform), Changed<GlobalTransform>>>,
     joints: Extract<Query<&GlobalTransform>>,
     mut removed_skinned_meshes_query: Extract<RemovedComponents<SkinnedMesh>>,
+    mut skeleton_cache: Local<
+        HashMap<(AssetId<SkinnedMeshInverseBindposes>, Entity, usize), (Entity, usize, bool)>,
+    >,
 ) {
     let skin_uniforms = skin_uniforms.into_inner();
 
@@ -299,16 +303,21 @@ pub fn extract_skins(
     );
 
     // Extract the transforms for all joints from the scene, and write them into
-    // the staging buffer at the appropriate spot.
-    for (skin_entity, skin) in &skinned_meshes {
-        extract_joints_for_skin(
-            skin_entity.into(),
-            skin,
-            skin_uniforms,
-            &changed_skinned_meshes,
-            &skinned_mesh_inverse_bindposes,
-            &changed_transforms,
-        );
+    // the staging buffer at the appropriate spot. Skip completely if no GlobalTransform changed.
+    if !changed_transforms.is_empty() {
+        skeleton_cache.clear();
+        for (skin_entity, skin) in &skinned_meshes {
+            extract_joints_for_skin(
+                skin_entity,
+                skin,
+                skin_uniforms,
+                &skinned_meshes,
+                &changed_skinned_meshes,
+                &skinned_mesh_inverse_bindposes,
+                &changed_transforms,
+                &mut skeleton_cache,
+            );
+        }
     }
 
     // Delete skins that became invisible.
@@ -364,10 +373,15 @@ fn add_or_delete_skins(
 
 /// Extracts all joints for a single skin and writes their transforms into the
 /// CPU staging buffer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal extraction helper passing query references and local cache."
+)]
 fn extract_joints_for_skin(
-    skin_entity: MainEntity,
+    skin_entity_raw: Entity,
     skin: &SkinnedMesh,
     skin_uniforms: &mut SkinUniforms,
+    skinned_meshes: &Query<(Entity, &SkinnedMesh)>,
     changed_skinned_meshes: &Query<
         (Entity, &ViewVisibility, &SkinnedMesh),
         Or<(
@@ -378,24 +392,58 @@ fn extract_joints_for_skin(
     >,
     skinned_mesh_inverse_bindposes: &Assets<SkinnedMeshInverseBindposes>,
     changed_transforms: &Query<(Entity, &GlobalTransform), Changed<GlobalTransform>>,
+    skeleton_cache: &mut HashMap<
+        (AssetId<SkinnedMeshInverseBindposes>, Entity, usize),
+        (Entity, usize, bool),
+    >,
 ) {
-    // If we initialized the skin this frame, we already populated all
-    // the joints, so there's no need to populate them again.
-    if changed_skinned_meshes.contains(*skin_entity) {
-        return;
-    }
+    let skin_entity = MainEntity::from(skin_entity_raw);
 
     // Fetch information about the skin.
     let Some(skin_uniform_info) = skin_uniforms.skin_uniform_info.get(&skin_entity) else {
         return;
     };
+    let dst_offset = skin_uniform_info.offset() as usize;
+
+    // If we initialized the skin this frame, we already populated all
+    // the joints, so record it in the cache for sibling meshes sharing the skeleton.
+    if changed_skinned_meshes.contains(skin_entity_raw) {
+        if let Some(&first_joint) = skin.joints.first() {
+            let key = (skin.inverse_bindposes.id(), first_joint, skin.joints.len());
+            skeleton_cache
+                .entry(key)
+                .or_insert((skin_entity_raw, dst_offset, true));
+        }
+        return;
+    }
+
     let Some(skinned_mesh_inverse_bindposes) =
         skinned_mesh_inverse_bindposes.get(&skin.inverse_bindposes)
     else {
         return;
     };
 
+    let joint_count = skin.joints.len().min(skinned_mesh_inverse_bindposes.len());
+    if joint_count == 0 {
+        return;
+    }
+
+    let cache_key = (skin.inverse_bindposes.id(), skin.joints[0], skin.joints.len());
+    if let Some(&(src_entity, src_offset, any_changed)) = skeleton_cache.get(&cache_key)
+        && skinned_meshes
+            .get(src_entity)
+            .is_ok_and(|(_, src_skin)| src_skin.joints == skin.joints)
+    {
+        if any_changed {
+            skin_uniforms
+                .current_staging_buffer
+                .copy_within(src_offset..src_offset + joint_count, dst_offset);
+        }
+        return;
+    }
+
     // Calculate and write in the new joint matrices, if they changed this frame.
+    let mut any_changed = false;
     for (joint_index, (&joint, skinned_mesh_inverse_bindpose)) in skin
         .joints
         .iter()
@@ -407,10 +455,12 @@ fn extract_joints_for_skin(
             continue;
         };
 
+        any_changed = true;
         let joint_matrix = joint_transform.affine() * *skinned_mesh_inverse_bindpose;
-        skin_uniforms.current_staging_buffer[skin_uniform_info.offset() as usize + joint_index] =
-            joint_matrix;
+        skin_uniforms.current_staging_buffer[dst_offset + joint_index] = joint_matrix;
     }
+
+    skeleton_cache.insert(cache_key, (skin_entity_raw, dst_offset, any_changed));
 }
 
 /// Allocates space for a new skin in the buffers, and populates its joints.
