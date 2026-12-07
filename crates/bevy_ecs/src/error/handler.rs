@@ -116,10 +116,18 @@ pub type ErrorHandler = fn(BevyError, ErrorContext);
 #[derive(Resource, Deref, DerefMut, Copy, Clone)]
 pub struct FallbackErrorHandler(pub ErrorHandler);
 
+const DEFAULT_ERROR_HANDLER: ErrorHandler = match_severity;
+
 impl Default for FallbackErrorHandler {
     fn default() -> Self {
-        Self(match_severity)
+        Self(DEFAULT_ERROR_HANDLER)
     }
+}
+
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn is_default_panic_resuming_handler(handler: ErrorHandler) -> bool {
+    core::ptr::fn_addr_eq(handler, DEFAULT_ERROR_HANDLER)
 }
 
 /// Error handler that defers to an error's [`Severity`].
