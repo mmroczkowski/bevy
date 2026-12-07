@@ -251,6 +251,11 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
         if table.is_empty() {
             return accum;
         }
+        if !F::IS_ARCHETYPAL
+            && !F::may_match_table(&self.query_state.filter_state, &self.cursor.filter, table)
+        {
+            return accum;
+        }
 
         D::set_table(&mut self.cursor.fetch, &self.query_state.fetch_state, table);
         F::set_table(
@@ -319,6 +324,16 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             return accum;
         }
         let table = self.tables.get(archetype.table_id()).debug_checked_unwrap();
+        if !F::IS_ARCHETYPAL
+            && !F::may_match_archetype(
+                &self.query_state.filter_state,
+                &self.cursor.filter,
+                archetype,
+                table,
+            )
+        {
+            return accum;
+        }
         D::set_archetype(
             &mut self.cursor.fetch,
             &self.query_state.fetch_state,
@@ -397,6 +412,16 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             archetype.len() == table.entity_count(),
             "archetype and its table must have the same length. "
         );
+        if !F::IS_ARCHETYPAL
+            && !F::may_match_archetype(
+                &self.query_state.filter_state,
+                &self.cursor.filter,
+                archetype,
+                table,
+            )
+        {
+            return accum;
+        }
 
         D::set_archetype(
             &mut self.cursor.fetch,
@@ -3041,12 +3066,20 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
     ) -> Self {
         let fetch = D::init_fetch(world, &query_state.fetch_state, last_run, this_run);
         let filter = F::init_fetch(world, &query_state.filter_state, last_run, this_run);
+        let storage_id_iter = if !F::IS_ARCHETYPAL
+            && !query_state.is_transmuted
+            && !F::may_match_world(&query_state.filter_state, &filter)
+        {
+            [].iter()
+        } else {
+            query_state.matched_storage_ids.iter()
+        };
         QueryIterationCursor {
             fetch,
             filter,
             table_entities: &[],
             archetype_entities: &[],
-            storage_id_iter: query_state.matched_storage_ids.iter(),
+            storage_id_iter,
             is_dense: query_state.is_dense,
             current_len: 0,
             current_row: 0,
@@ -3160,6 +3193,11 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
                     if table.is_empty() {
                         continue;
                     }
+                    if !F::IS_ARCHETYPAL
+                        && !F::may_match_table(&query_state.filter_state, &self.filter, table)
+                    {
+                        continue;
+                    }
                     // SAFETY: `table` is from the world that `fetch/filter` were created for,
                     // `fetch_state`/`filter_state` are the states that `fetch/filter` were initialized with
                     unsafe {
@@ -3204,6 +3242,16 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
                         continue;
                     }
                     let table = tables.get(archetype.table_id()).debug_checked_unwrap();
+                    if !F::IS_ARCHETYPAL
+                        && !F::may_match_archetype(
+                            &query_state.filter_state,
+                            &self.filter,
+                            archetype,
+                            table,
+                        )
+                    {
+                        continue;
+                    }
                     // SAFETY: `archetype` and `tables` are from the world that `fetch/filter` were created for,
                     // `fetch_state`/`filter_state` are the states that `fetch/filter` were initialized with
                     unsafe {

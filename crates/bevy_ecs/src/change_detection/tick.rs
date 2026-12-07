@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use bevy_ecs_macros::Event;
 #[cfg(feature = "bevy_reflect")]
 use bevy_reflect::Reflect;
@@ -5,10 +6,10 @@ use core::{
     cell::UnsafeCell,
     fmt::{self, Debug, Formatter},
     panic::Location,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::change_detection::{MaybeLocation, MAX_CHANGE_AGE};
+use crate::change_detection::{MaybeLocation, CHECK_TICK_THRESHOLD, MAX_CHANGE_AGE};
 
 /// A value that tracks when a system ran relative to other systems.
 /// This is used to power change detection.
@@ -96,15 +97,51 @@ impl Tick {
 /// atomically. It's used for summary ticks.
 #[derive(Default)]
 pub struct AtomicTick {
-    /// The atomic tick value.
-    tick: AtomicU32,
+    /// The atomic tick value, or `UNINITIALIZED` if never written.
+    tick: AtomicU64,
 }
 
 impl AtomicTick {
+    const UNINITIALIZED: u64 = u64::MAX;
+
+    /// Creates an [`AtomicTick`] representing "never written yet".
+    #[inline]
+    pub(crate) const fn uninitialized() -> Self {
+        Self {
+            tick: AtomicU64::new(Self::UNINITIALIZED),
+        }
+    }
+
     /// Returns the current value of the tick.
+    #[inline]
     pub fn get(&self) -> Tick {
+        let raw = self.tick.load(Ordering::Relaxed);
         Tick {
-            tick: self.tick.load(Ordering::Relaxed),
+            tick: if raw == Self::UNINITIALIZED {
+                0
+            } else {
+                raw as u32
+            },
+        }
+    }
+
+    /// Returns the stored tick if it has ever been written, or `None` if uninitialized.
+    #[inline]
+    pub(crate) fn get_if_set(&self) -> Option<Tick> {
+        let raw = self.tick.load(Ordering::Relaxed);
+        if raw == Self::UNINITIALIZED {
+            None
+        } else {
+            Some(Tick { tick: raw as u32 })
+        }
+    }
+
+    /// Returns `true` if a tick has been written and is newer than `last_run` relative to `this_run`.
+    #[inline]
+    pub(crate) fn is_newer_than(&self, last_run: Tick, this_run: Tick) -> bool {
+        match self.get_if_set() {
+            Some(tick) => tick.is_newer_than(last_run, this_run),
+            None => false,
         }
     }
 
@@ -120,18 +157,179 @@ impl AtomicTick {
     /// newer). However, be warned that, because it uses relaxed ordering, a
     /// full mutex lock or similar barrier is required if you need to coordinate
     /// the synchronization of this value with other memory locations.
+    #[inline]
     pub fn set(&self, new_tick: Tick) {
-        // Do an unsynchronized read first.
-        //
-        // This is important on x86-64 (both Intel and AMD) to avoid a
-        // performance cliff. It has much smaller effects on AArch64, but it's
-        // still worth doing on e.g. Apple M2 in parallel mode, so I'm leaving
-        // it in.
-        //
-        // See benchmarks:
-        // https://github.com/bevyengine/bevy/pull/25157#issuecomment-5242287382
-        if self.tick.load(Ordering::Relaxed) != new_tick.get() {
-            self.tick.store(new_tick.get(), Ordering::Relaxed);
+        let new = u64::from(new_tick.get());
+        if self.tick.load(Ordering::Relaxed) != new {
+            self.tick.store(new, Ordering::Relaxed);
+        }
+    }
+
+    /// Monotonically advances this tick to at least `new_tick`, handling concurrent writers
+    /// and `u32` wraparound. Returns `true` if this call actually updated the stored tick.
+    #[inline]
+    pub(crate) fn set_max(&self, new_tick: Tick) -> bool {
+        let new = u64::from(new_tick.get());
+        let mut cur = self.tick.load(Ordering::Relaxed);
+        loop {
+            if cur == new {
+                return false;
+            }
+            if cur != Self::UNINITIALIZED
+                && (cur as u32).wrapping_sub(new_tick.get()) < CHECK_TICK_THRESHOLD
+            {
+                return false;
+            }
+            match self
+                .tick
+                .compare_exchange_weak(cur, new, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Advances this tick to `candidate` if `candidate` is newer than the current value relative to
+    /// `this_run`. Caller must have exclusive access (e.g. during archetype migration).
+    #[inline]
+    pub(crate) fn set_max_exclusive(&self, candidate: Tick, this_run: Tick) {
+        if self
+            .get_if_set()
+            .is_none_or(|cur| candidate.is_newer_than(cur, this_run))
+        {
+            self.tick.store(u64::from(candidate.get()), Ordering::Relaxed);
+        }
+    }
+
+    /// Clamps the stored tick if it exceeds [`Tick::MAX`].
+    #[inline]
+    pub(crate) fn check_tick(&self, check: CheckChangeTicks) {
+        if let Some(mut value) = self.get_if_set()
+            && value.check_tick(check)
+        {
+            self.tick.store(u64::from(value.get()), Ordering::Relaxed);
+        }
+    }
+}
+
+/// World-level summary ticks for a single registered component type.
+#[derive(Debug)]
+pub(crate) struct WorldComponentTicks {
+    pub(crate) added: AtomicTick,
+    pub(crate) changed: AtomicTick,
+}
+
+impl WorldComponentTicks {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            added: AtomicTick::uninitialized(),
+            changed: AtomicTick::uninitialized(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn check_tick(&self, check: CheckChangeTicks) {
+        self.added.check_tick(check);
+        self.changed.check_tick(check);
+    }
+}
+
+/// Per-column summary ticks linked to the component's world-level ticks.
+#[derive(Debug)]
+pub(crate) struct ColumnTicks {
+    pub(crate) added: AtomicTick,
+    pub(crate) changed: AtomicTick,
+    pub(crate) world: Arc<WorldComponentTicks>,
+    pub(crate) has_public_summary_tick: bool,
+}
+
+impl ColumnTicks {
+    #[inline]
+    pub(crate) fn new(world: Arc<WorldComponentTicks>, has_public_summary_tick: bool) -> Self {
+        Self {
+            added: AtomicTick::uninitialized(),
+            changed: AtomicTick::uninitialized(),
+            world,
+            has_public_summary_tick,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_changed(&self, tick: Tick) {
+        if self.changed.set_max(tick) {
+            self.world.changed.set_max(tick);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_added(&self, tick: Tick) {
+        if self.added.set_max(tick) {
+            self.world.added.set_max(tick);
+        }
+        if self.changed.set_max(tick) {
+            self.world.changed.set_max(tick);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn public_summary_tick(&self) -> Option<&AtomicTick> {
+        self.has_public_summary_tick.then_some(&self.changed)
+    }
+
+    #[inline]
+    pub(crate) fn check_tick(&self, check: CheckChangeTicks) {
+        self.added.check_tick(check);
+        self.changed.check_tick(check);
+    }
+}
+
+/// Target for summary-tick propagation on mutable component borrows.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum SummaryTickTarget<'w> {
+    None,
+    PublicSummary(&'w AtomicTick),
+    Column(&'w ColumnTicks),
+}
+
+impl<'w> SummaryTickTarget<'w> {
+    #[inline]
+    pub(crate) fn from_public_summary(summary_tick: Option<&'w AtomicTick>) -> Self {
+        match summary_tick {
+            Some(tick) => Self::PublicSummary(tick),
+            None => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_changed(&self, tick: Tick) {
+        match self {
+            Self::Column(ct) => ct.mark_changed(tick),
+            Self::PublicSummary(st) => {
+                st.set(tick);
+            }
+            Self::None => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_added(&self, tick: Tick) {
+        match self {
+            Self::Column(ct) => ct.mark_added(tick),
+            Self::PublicSummary(st) => {
+                st.set(tick);
+            }
+            Self::None => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn public_summary_tick(&self) -> Option<&'w AtomicTick> {
+        match self {
+            Self::Column(ct) => ct.public_summary_tick(),
+            Self::PublicSummary(st) => Some(st),
+            Self::None => None,
         }
     }
 }
@@ -191,6 +389,8 @@ pub struct ComponentTickCells<'a> {
     /// The summary tick for the column, if the component is dense and has a
     /// summary tick.
     pub summary_tick: Option<&'a AtomicTick>,
+    /// Internal per-column and world summary ticks for automatic change-filter skipping.
+    pub(crate) column_ticks: Option<&'a ColumnTicks>,
 }
 
 /// Records when a component or resource was added and when it was last mutably dereferenced (or added).

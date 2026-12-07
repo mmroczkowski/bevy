@@ -301,6 +301,7 @@ impl ComponentSparseSet {
                     changed: self.dense.get_changed_tick_unchecked(dense_index),
                     changed_by: self.dense.get_changed_by_unchecked(dense_index),
                     summary_tick: self.dense.get_summary_tick(),
+                    column_ticks: Some(self.dense.get_column_ticks()),
                 },
             ))
         }
@@ -328,6 +329,11 @@ impl ComponentSparseSet {
         assert_eq!(entity, self.entities[dense_index.index()]);
         // SAFETY: if the sparse index points to something in the dense vec, it exists
         unsafe { Some(self.dense.get_changed_tick_unchecked(dense_index)) }
+    }
+
+    #[inline]
+    pub(crate) fn column_ticks(&self) -> &crate::change_detection::ColumnTicks {
+        self.dense.get_column_ticks()
     }
 
     /// Returns a reference to the "added" and "changed" ticks of the entity's component value.

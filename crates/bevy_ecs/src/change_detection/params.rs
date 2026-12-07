@@ -1,5 +1,8 @@
 use crate::{
-    change_detection::{traits::*, AtomicTick, ComponentTickCells, MaybeLocation, Tick},
+    change_detection::{
+        traits::*, AtomicTick, ColumnTicks, ComponentTickCells, MaybeLocation, SummaryTickTarget,
+        Tick,
+    },
     component::Mutable,
     ptr::PtrMut,
     resource::Resource,
@@ -248,9 +251,8 @@ pub(crate) struct ComponentTicksMut<'w> {
     pub(crate) changed_by: MaybeLocation<&'w mut &'static Location<'static>>,
     pub(crate) last_run: Tick,
     pub(crate) this_run: Tick,
-    /// A reference to the summary tick for the component, if the component is
-    /// dense and has a summary tick.
-    pub(crate) summary_tick: Option<&'w AtomicTick>,
+    /// Target for updating per-column and world summary ticks on mutation.
+    pub(crate) summary_tick: SummaryTickTarget<'w>,
 }
 
 impl<'w> ComponentTicksMut<'w> {
@@ -262,6 +264,10 @@ impl<'w> ComponentTicksMut<'w> {
         last_run: Tick,
         this_run: Tick,
     ) -> Self {
+        let summary_tick = match cells.column_ticks {
+            Some(ct) => SummaryTickTarget::Column(ct),
+            None => SummaryTickTarget::from_public_summary(cells.summary_tick),
+        };
         Self {
             // SAFETY: Caller ensures there is no alias to the cell.
             added: unsafe { cells.added.deref_mut() },
@@ -271,7 +277,7 @@ impl<'w> ComponentTicksMut<'w> {
             changed_by: unsafe { cells.changed_by.map(|changed_by| changed_by.deref_mut()) },
             last_run,
             this_run,
-            summary_tick: cells.summary_tick,
+            summary_tick,
         }
     }
 }
@@ -300,7 +306,7 @@ pub struct ContiguousComponentTicksMut<'w> {
     pub(crate) changed_by: MaybeLocation<&'w mut [&'static Location<'static>]>,
     pub(crate) last_run: Tick,
     pub(crate) this_run: Tick,
-    pub(crate) summary_tick: Option<&'w AtomicTick>,
+    pub(crate) summary_tick: SummaryTickTarget<'w>,
 }
 
 impl<'w> ContiguousComponentTicksMut<'w> {
@@ -312,7 +318,7 @@ impl<'w> ContiguousComponentTicksMut<'w> {
     pub(crate) unsafe fn from_slice_ptrs(
         added: ThinSlicePtr<'w, UnsafeCell<Tick>>,
         changed: ThinSlicePtr<'w, UnsafeCell<Tick>>,
-        summary_tick: Option<&'w AtomicTick>,
+        column_ticks: &'w ColumnTicks,
         changed_by: MaybeLocation<ThinSlicePtr<'w, UnsafeCell<&'static Location<'static>>>>,
         range: Range<usize>,
         this_run: Tick,
@@ -329,7 +335,7 @@ impl<'w> ContiguousComponentTicksMut<'w> {
             added: unsafe { added.slice_mut_unchecked(range.clone()) },
             // SAFETY: see above.
             changed: unsafe { changed.slice_mut_unchecked(range.clone()) },
-            summary_tick,
+            summary_tick: SummaryTickTarget::Column(column_ticks),
             // SAFETY: see above.
             changed_by: changed_by.map(|v| unsafe { v.slice_mut_unchecked(range) }),
             last_run,
@@ -366,7 +372,7 @@ impl<'w> ContiguousComponentTicksMut<'w> {
         eq.then_some(Self {
             added,
             changed,
-            summary_tick,
+            summary_tick: SummaryTickTarget::from_public_summary(summary_tick),
             changed_by: caller,
             last_run,
             this_run,
@@ -390,11 +396,13 @@ impl<'w> ContiguousComponentTicksMut<'w> {
 
     /// Returns mutable added ticks' slice.
     pub fn added_mut(&mut self) -> &mut [Tick] {
+        self.summary_tick.mark_added(self.this_run);
         self.added
     }
 
     /// Returns mutable changed ticks' slice.
     pub fn changed_mut(&mut self) -> &mut [Tick] {
+        self.summary_tick.mark_changed(self.this_run);
         self.changed
     }
 
@@ -481,9 +489,7 @@ impl<'w> ContiguousComponentTicksMut<'w> {
             *t = this_run;
         }
 
-        if let Some(summary_tick) = self.summary_tick {
-            summary_tick.set(this_run);
-        }
+        self.summary_tick.mark_changed(this_run);
     }
 
     /// Returns a `ContiguousComponentTicksMut` with a smaller lifetime.
@@ -520,7 +526,7 @@ impl<'w> From<ContiguousComponentTicksMut<'w>> for ContiguousComponentTicksRef<'
         Self {
             added: value.added,
             changed: value.changed,
-            summary_tick: value.summary_tick,
+            summary_tick: value.summary_tick.public_summary_tick(),
             changed_by: value.changed_by.map(|v| &*v),
             last_run: value.last_run,
             this_run: value.this_run,
@@ -1056,7 +1062,7 @@ impl<'w, T: ?Sized> Mut<'w, T> {
                 changed_by: caller,
                 last_run,
                 this_run,
-                summary_tick,
+                summary_tick: SummaryTickTarget::from_public_summary(summary_tick),
             },
         }
     }

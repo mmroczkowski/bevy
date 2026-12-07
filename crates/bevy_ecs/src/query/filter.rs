@@ -110,6 +110,30 @@ pub unsafe trait QueryFilter: WorldQuery {
         entity: Entity,
         table_row: TableRow,
     ) -> bool;
+
+    /// Returns `false` if this filter is guaranteed not to match any entity in the world
+    /// for the current `(last_run, this_run)` ticks.
+    #[inline(always)]
+    fn may_match_world(_state: &Self::State, _fetch: &Self::Fetch<'_>) -> bool {
+        true
+    }
+
+    /// Returns `false` if this filter is guaranteed not to match any entity in `table`.
+    #[inline(always)]
+    fn may_match_table(_state: &Self::State, _fetch: &Self::Fetch<'_>, _table: &Table) -> bool {
+        true
+    }
+
+    /// Returns `false` if this filter is guaranteed not to match any entity in `archetype`.
+    #[inline(always)]
+    fn may_match_archetype(
+        state: &Self::State,
+        fetch: &Self::Fetch<'_>,
+        _archetype: &Archetype,
+        table: &Table,
+    ) -> bool {
+        Self::may_match_table(state, fetch, table)
+    }
 }
 
 /// Filter that selects entities with a component `T`.
@@ -562,6 +586,63 @@ macro_rules! impl_or_query_filter {
                     // so we treat them as matching for non-archetypal queries, as well.
                     || !(false $(|| $filter.matches)*))
             }
+
+            #[inline(always)]
+            fn may_match_world(state: &Self::State, fetch: &Self::Fetch<'_>) -> bool {
+                if Self::IS_ARCHETYPAL {
+                    return true;
+                }
+                let ($($state,)*) = state;
+                let ($($filter,)*) = fetch;
+                false $(|| $filter::may_match_world($state, &$filter.fetch))*
+            }
+
+            #[inline(always)]
+            fn may_match_table(state: &Self::State, fetch: &Self::Fetch<'_>, table: &Table) -> bool {
+                if Self::IS_ARCHETYPAL {
+                    return true;
+                }
+                let ($($state,)*) = state;
+                let ($($filter,)*) = fetch;
+                #[allow(unused_mut, reason = "Zero-length tuples never mutate these flags.")]
+                let mut any_matched = false;
+                #[allow(unused_mut, reason = "Zero-length tuples never mutate these flags.")]
+                let mut any_may_match = false;
+                $(
+                    let matched = $filter::matches_component_set($state, &|id| table.has_column(id));
+                    any_matched |= matched;
+                    if matched && $filter::may_match_table($state, &$filter.fetch, table) {
+                        any_may_match = true;
+                    }
+                )*
+                any_may_match || !any_matched
+            }
+
+            #[inline(always)]
+            fn may_match_archetype(
+                state: &Self::State,
+                fetch: &Self::Fetch<'_>,
+                archetype: &Archetype,
+                table: &Table,
+            ) -> bool {
+                if Self::IS_ARCHETYPAL {
+                    return true;
+                }
+                let ($($state,)*) = state;
+                let ($($filter,)*) = fetch;
+                #[allow(unused_mut, reason = "Zero-length tuples never mutate these flags.")]
+                let mut any_matched = false;
+                #[allow(unused_mut, reason = "Zero-length tuples never mutate these flags.")]
+                let mut any_may_match = false;
+                $(
+                    let matched = $filter::matches_component_set($state, &|id| archetype.contains(id));
+                    any_matched |= matched;
+                    if matched && $filter::may_match_archetype($state, &$filter.fetch, archetype, table) {
+                        any_may_match = true;
+                    }
+                )*
+                any_may_match || !any_matched
+            }
         }
     };
 }
@@ -596,6 +677,32 @@ macro_rules! impl_tuple_query_filter {
                 let ($($name,)*) = fetch;
                 // SAFETY: The invariants are upheld by the caller.
                 true $(&& unsafe { $name::filter_fetch($state, $name, entity, table_row) })*
+            }
+
+            #[inline(always)]
+            fn may_match_world(state: &Self::State, fetch: &Self::Fetch<'_>) -> bool {
+                let ($($state,)*) = state;
+                let ($($name,)*) = fetch;
+                true $(&& $name::may_match_world($state, $name))*
+            }
+
+            #[inline(always)]
+            fn may_match_table(state: &Self::State, fetch: &Self::Fetch<'_>, table: &Table) -> bool {
+                let ($($state,)*) = state;
+                let ($($name,)*) = fetch;
+                true $(&& $name::may_match_table($state, $name, table))*
+            }
+
+            #[inline(always)]
+            fn may_match_archetype(
+                state: &Self::State,
+                fetch: &Self::Fetch<'_>,
+                archetype: &Archetype,
+                table: &Table,
+            ) -> bool {
+                let ($($state,)*) = state;
+                let ($($name,)*) = fetch;
+                true $(&& $name::may_match_archetype($state, $name, archetype, table))*
             }
         }
     };
@@ -768,6 +875,7 @@ pub struct AddedFetch<'w, T: Component> {
     >,
     last_run: Tick,
     this_run: Tick,
+    world_dirty: bool,
 }
 
 impl<T: Component> Clone for AddedFetch<'_, T> {
@@ -776,6 +884,7 @@ impl<T: Component> Clone for AddedFetch<'_, T> {
             ticks: self.ticks,
             last_run: self.last_run,
             this_run: self.this_run,
+            world_dirty: self.world_dirty,
         }
     }
 }
@@ -800,19 +909,33 @@ unsafe impl<T: Component> WorldQuery for Added<T> {
         last_run: Tick,
         this_run: Tick,
     ) -> Self::Fetch<'w> {
+        let ticks = StorageSwitch::new(
+            || None,
+            || {
+                // SAFETY: The underlying type associated with `component_id` is `T`,
+                // which we are allowed to access since we registered it in `update_component_access`.
+                // Note that we do not actually access any components' ticks in this function, we just get a shared
+                // reference to the sparse set, which is used to access the components' ticks in `Self::fetch`.
+                unsafe { world.storages().sparse_sets.get(id) }
+            },
+        );
+        let world_dirty = ticks.extract(
+            |_| {
+                world
+                    .components()
+                    .get_info(id)
+                    .is_some_and(|info| info.world_ticks().added.is_newer_than(last_run, this_run))
+            },
+            |sparse_set| {
+                sparse_set
+                    .is_some_and(|set| set.column_ticks().added.is_newer_than(last_run, this_run))
+            },
+        );
         Self::Fetch::<'w> {
-            ticks: StorageSwitch::new(
-                || None,
-                || {
-                    // SAFETY: The underlying type associated with `component_id` is `T`,
-                    // which we are allowed to access since we registered it in `update_component_access`.
-                    // Note that we do not actually access any components' ticks in this function, we just get a shared
-                    // reference to the sparse set, which is used to access the components' ticks in `Self::fetch`.
-                    unsafe { world.storages().sparse_sets.get(id) }
-                },
-            ),
+            ticks,
             last_run,
             this_run,
+            world_dirty,
         }
     }
 
@@ -921,6 +1044,25 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
             },
         )
     }
+
+    #[inline(always)]
+    fn may_match_world(_state: &Self::State, fetch: &Self::Fetch<'_>) -> bool {
+        fetch.world_dirty
+    }
+
+    #[inline(always)]
+    fn may_match_table(&component_id: &Self::State, fetch: &Self::Fetch<'_>, table: &Table) -> bool {
+        if !fetch.world_dirty {
+            return false;
+        }
+        if Self::IS_DENSE {
+            table
+                .get_column_ticks(component_id)
+                .is_some_and(|ticks| ticks.added.is_newer_than(fetch.last_run, fetch.this_run))
+        } else {
+            true
+        }
+    }
 }
 
 /// A filter on a component that only retains results the first time after they have been added or mutably dereferenced.
@@ -1005,6 +1147,7 @@ pub struct ChangedFetch<'w, T: Component> {
     >,
     last_run: Tick,
     this_run: Tick,
+    world_dirty: bool,
 }
 
 impl<T: Component> Clone for ChangedFetch<'_, T> {
@@ -1013,6 +1156,7 @@ impl<T: Component> Clone for ChangedFetch<'_, T> {
             ticks: self.ticks,
             last_run: self.last_run,
             this_run: self.this_run,
+            world_dirty: self.world_dirty,
         }
     }
 }
@@ -1037,19 +1181,33 @@ unsafe impl<T: Component> WorldQuery for Changed<T> {
         last_run: Tick,
         this_run: Tick,
     ) -> Self::Fetch<'w> {
+        let ticks = StorageSwitch::new(
+            || None,
+            || {
+                // SAFETY: The underlying type associated with `component_id` is `T`,
+                // which we are allowed to access since we registered it in `update_component_access`.
+                // Note that we do not actually access any components' ticks in this function, we just get a shared
+                // reference to the sparse set, which is used to access the components' ticks in `Self::fetch`.
+                unsafe { world.storages().sparse_sets.get(id) }
+            },
+        );
+        let world_dirty = ticks.extract(
+            |_| {
+                world.components().get_info(id).is_some_and(|info| {
+                    info.world_ticks().changed.is_newer_than(last_run, this_run)
+                })
+            },
+            |sparse_set| {
+                sparse_set.is_some_and(|set| {
+                    set.column_ticks().changed.is_newer_than(last_run, this_run)
+                })
+            },
+        );
         Self::Fetch::<'w> {
-            ticks: StorageSwitch::new(
-                || None,
-                || {
-                    // SAFETY: The underlying type associated with `component_id` is `T`,
-                    // which we are allowed to access since we registered it in `update_component_access`.
-                    // Note that we do not actually access any components' ticks in this function, we just get a shared
-                    // reference to the sparse set, which is used to access the components' ticks in `Self::fetch`.
-                    unsafe { world.storages().sparse_sets.get(id) }
-                },
-            ),
+            ticks,
             last_run,
             this_run,
+            world_dirty,
         }
     }
 
@@ -1158,6 +1316,25 @@ unsafe impl<T: Component> QueryFilter for Changed<T> {
                 tick.deref().is_newer_than(fetch.last_run, fetch.this_run)
             },
         )
+    }
+
+    #[inline(always)]
+    fn may_match_world(_state: &Self::State, fetch: &Self::Fetch<'_>) -> bool {
+        fetch.world_dirty
+    }
+
+    #[inline(always)]
+    fn may_match_table(&component_id: &Self::State, fetch: &Self::Fetch<'_>, table: &Table) -> bool {
+        if !fetch.world_dirty {
+            return false;
+        }
+        if Self::IS_DENSE {
+            table
+                .get_column_ticks(component_id)
+                .is_some_and(|ticks| ticks.changed.is_newer_than(fetch.last_run, fetch.this_run))
+        } else {
+            true
+        }
     }
 }
 

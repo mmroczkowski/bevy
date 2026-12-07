@@ -35,7 +35,7 @@ mod tests {
     use crate::{
         change_detection::{
             AtomicTick, ComponentTicks, ComponentTicksMut, MaybeLocation, Mut, NonSendMut, Ref,
-            ResMut, Tick, CHECK_TICK_THRESHOLD, MAX_CHANGE_AGE,
+            ResMut, SummaryTickTarget, Tick, CHECK_TICK_THRESHOLD, MAX_CHANGE_AGE,
         },
         component::Component,
         system::{IntoSystem, Single, System},
@@ -162,7 +162,7 @@ mod tests {
             changed_by: caller.as_mut(),
             last_run: Tick::new(3),
             this_run: Tick::new(4),
-            summary_tick: Some(&summary_tick),
+            summary_tick: SummaryTickTarget::PublicSummary(&summary_tick),
         };
         let mut res = R {};
 
@@ -216,7 +216,7 @@ mod tests {
             changed_by: caller.as_mut(),
             last_run: Tick::new(3),
             this_run: Tick::new(4),
-            summary_tick: Some(&summary_tick),
+            summary_tick: SummaryTickTarget::PublicSummary(&summary_tick),
         };
         let mut res = R {};
 
@@ -251,7 +251,7 @@ mod tests {
             changed_by: caller.as_mut(),
             last_run,
             this_run,
-            summary_tick: Some(&summary_tick),
+            summary_tick: SummaryTickTarget::PublicSummary(&summary_tick),
         };
 
         let mut outer = Outer(0);
@@ -341,7 +341,7 @@ mod tests {
             changed_by: caller.as_mut(),
             last_run,
             this_run,
-            summary_tick: Some(&summary_tick),
+            summary_tick: SummaryTickTarget::PublicSummary(&summary_tick),
         };
 
         let mut value: i32 = 5;
@@ -379,7 +379,7 @@ mod tests {
             changed_by: caller.as_mut(),
             last_run: Tick::new(3),
             this_run: Tick::new(4),
-            summary_tick: Some(&summary_tick),
+            summary_tick: SummaryTickTarget::PublicSummary(&summary_tick),
         };
         let mut c = C {};
 

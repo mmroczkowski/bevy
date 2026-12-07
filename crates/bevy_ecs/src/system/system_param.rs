@@ -773,7 +773,7 @@ unsafe impl<'a, T: Resource<Mutability = Mutable>> SystemParam for ResMut<'a, T>
                 changed_by: value.ticks.changed_by,
                 last_run: system_meta.last_run,
                 this_run: change_tick,
-                summary_tick: None,
+                summary_tick: value.ticks.summary_tick,
             },
         })
     }

@@ -94,6 +94,7 @@ pub struct QueryState<D: QueryData, F: QueryFilter = ()> {
     // Represents whether this query iteration is dense or not. When this is true
     // `matched_storage_ids` stores `TableId`s, otherwise it stores `ArchetypeId`s.
     pub(super) is_dense: bool,
+    pub(super) is_transmuted: bool,
     pub(crate) fetch_state: D::State,
     pub(crate) filter_state: F::State,
     #[cfg(feature = "trace")]
@@ -407,6 +408,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             archetype_generation: ArchetypeGeneration::initial(),
             matched_storage_ids: Vec::new(),
             is_dense,
+            is_transmuted: false,
             fetch_state,
             filter_state,
             component_access,
@@ -450,6 +452,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             archetype_generation: ArchetypeGeneration::initial(),
             matched_storage_ids: Vec::new(),
             is_dense,
+            is_transmuted: false,
             fetch_state,
             filter_state,
             component_access,
@@ -832,6 +835,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             archetype_generation: self.archetype_generation,
             matched_storage_ids: self.matched_storage_ids.clone(),
             is_dense,
+            is_transmuted: true,
             fetch_state,
             filter_state,
             component_access: self_access,
@@ -980,6 +984,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             archetype_generation: self.archetype_generation,
             matched_storage_ids,
             is_dense,
+            is_transmuted: self.is_transmuted || other.is_transmuted,
             fetch_state: new_fetch_state,
             filter_state: new_filter_state,
             component_access: joined_component_access,
@@ -1764,12 +1769,28 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                 }
             };
 
+            let filter_fetch = (!F::IS_ARCHETYPAL)
+                .then(|| F::init_fetch(world, &self.filter_state, last_run, this_run));
+
             for storage_id in &self.matched_storage_ids {
                 let count = storage_entity_count(*storage_id);
 
                 // skip empty storage
                 if count == 0 {
                     continue;
+                }
+                if let Some(ref filter) = filter_fetch {
+                    let may_match = if self.is_dense {
+                        let table = &tables[storage_id.table_id];
+                        F::may_match_table(&self.filter_state, filter, table)
+                    } else {
+                        let archetype = &archetypes[storage_id.archetype_id];
+                        let table = &tables[archetype.table_id()];
+                        F::may_match_archetype(&self.filter_state, filter, archetype, table)
+                    };
+                    if !may_match {
+                        continue;
+                    }
                 }
                 // immediately submit large storage
                 if count >= batch_size {

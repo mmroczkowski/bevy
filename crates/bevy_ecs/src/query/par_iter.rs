@@ -108,13 +108,44 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
         {
-            let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
-            let batch_size = if thread_count <= 1 {
-                0
+            let filter_fetch = if !F::IS_ARCHETYPAL {
+                // SAFETY: `world` has read access to filter components registered in `self.state`.
+                let filter = unsafe {
+                    F::init_fetch(
+                        self.world,
+                        &self.state.filter_state,
+                        self.last_run,
+                        self.this_run,
+                    )
+                };
+                if !self.state.is_transmuted
+                    && !F::may_match_world(&self.state.filter_state, &filter)
+                {
+                    return;
+                }
+                Some(filter)
             } else {
-                self.get_batch_size(thread_count).max(1)
+                None
             };
-            if thread_count <= 1 || self.matched_item_bound() <= ITEMS_ITERATED_WITHOUT_TASKS {
+
+            let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
+            if thread_count <= 1 {
+                let init = init();
+                // SAFETY: See the safety comment above.
+                unsafe {
+                    self.state
+                        .query_unchecked_manual_with_ticks(self.world, self.last_run, self.this_run)
+                        .into_iter()
+                        .fold(init, func);
+                }
+                return;
+            }
+
+            let (total_items, max_items) = self.matched_item_bound_and_max(filter_fetch.as_ref());
+            if total_items == 0 {
+                return;
+            }
+            if total_items <= ITEMS_ITERATED_WITHOUT_TASKS {
                 let init = init();
                 // SAFETY: See the safety comment above.
                 unsafe {
@@ -124,6 +155,10 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
                         .fold(init, func);
                 }
             } else {
+                let batch_size = self
+                    .batching_strategy
+                    .calc_batch_size(|| max_items, thread_count)
+                    .max(1) as u32;
                 // SAFETY: See the safety comment above.
                 unsafe {
                     self.state.par_fold_init_unchecked_manual(
@@ -140,47 +175,51 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
-    fn matched_item_bound(&self) -> usize {
-        let id_iter = self.state.matched_storage_ids.iter();
+    fn matched_item_bound_and_max(&self, filter_fetch: Option<&F::Fetch<'w>>) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut max_len = 0usize;
+        // SAFETY: We only access table metadata and read-only filter ticks.
+        let tables = unsafe { &self.world.world_metadata().storages().tables };
         if self.state.is_dense {
-            // SAFETY: We only access table metadata.
-            let tables = unsafe { &self.world.world_metadata().storages().tables };
-            id_iter
+            for id in &self.state.matched_storage_ids {
                 // SAFETY: The if check ensures that matched_storage_ids stores TableIds
-                .map(|id| unsafe { tables[id.table_id].entity_count() } as usize)
-                .sum()
+                let table = &tables[unsafe { id.table_id }];
+                let len = table.entity_count() as usize;
+                if len == 0 {
+                    continue;
+                }
+                if let Some(filter) = filter_fetch
+                    && !F::may_match_table(&self.state.filter_state, filter, table)
+                {
+                    continue;
+                }
+                total += len;
+                if len > max_len {
+                    max_len = len;
+                }
+            }
         } else {
             let archetypes = &self.world.archetypes();
-            id_iter
+            for id in &self.state.matched_storage_ids {
                 // SAFETY: The if check ensures that matched_storage_ids stores ArchetypeIds
-                .map(|id| unsafe { archetypes[id.archetype_id].len() } as usize)
-                .sum()
-        }
-    }
-
-    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
-    fn get_batch_size(&self, thread_count: usize) -> u32 {
-        let max_items = || {
-            let id_iter = self.state.matched_storage_ids.iter();
-            if self.state.is_dense {
-                // SAFETY: We only access table metadata.
-                let tables = unsafe { &self.world.world_metadata().storages().tables };
-                id_iter
-                    // SAFETY: The if check ensures that matched_storage_ids stores TableIds
-                    .map(|id| unsafe { tables[id.table_id].entity_count() })
-                    .max()
-            } else {
-                let archetypes = &self.world.archetypes();
-                id_iter
-                    // SAFETY: The if check ensures that matched_storage_ids stores ArchetypeIds
-                    .map(|id| unsafe { archetypes[id.archetype_id].len() })
-                    .max()
+                let archetype = &archetypes[unsafe { id.archetype_id }];
+                let len = archetype.len() as usize;
+                if len == 0 {
+                    continue;
+                }
+                if let Some(filter) = filter_fetch {
+                    let table = &tables[archetype.table_id()];
+                    if !F::may_match_archetype(&self.state.filter_state, filter, archetype, table) {
+                        continue;
+                    }
+                }
+                total += len;
+                if len > max_len {
+                    max_len = len;
+                }
             }
-            .map(|v| v as usize)
-            .unwrap_or(0)
-        };
-        self.batching_strategy
-            .calc_batch_size(max_items, thread_count) as u32
+        }
+        (total, max_len)
     }
 }
 
@@ -328,9 +367,23 @@ where
                     return;
                 }
 
+                let (total_items, max_items) = self.matched_item_bound_and_max();
+                if total_items == 0 {
+                    return;
+                }
+                if total_items <= ITEMS_ITERATED_WITHOUT_TASKS {
+                    QueryContiguousIter::new(self.world, self.state, self.last_run, self.this_run)
+                        .unwrap()
+                        .fold(init(), func);
+                    return;
+                }
+
                 // Dispatch to `contiguous_par_fold_init_unchecked_manual` for
                 // parallel iteration.
-                let batch_size = self.get_batch_size(thread_count).max(1);
+                let batch_size = self
+                    .batching_strategy
+                    .calc_batch_size(|| max_items, thread_count)
+                    .max(1) as u32;
                 self.state.contiguous_par_fold_init_unchecked_manual(
                     init,
                     self.world,
@@ -343,27 +396,21 @@ where
         }
     }
 
-    /// Returns the size of each batch in rows, given a thread count and the
-    /// current batching strategy.
     #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
-    fn get_batch_size(&self, thread_count: usize) -> u32 {
-        let max_items = || {
-            let id_iter = self.state.matched_storage_ids.iter();
-            // SAFETY: We only access table metadata.
-            let tables = unsafe { &self.world.storages().tables };
-            id_iter
-                .map(|id| {
-                    // SAFETY: Contiguous iteration can only process tables, so
-                    // we must have a table here.
-                    let table_id = unsafe { id.table_id };
-                    tables[table_id].entity_count()
-                })
-                .max()
-                .map(|v| v as usize)
-                .unwrap_or(0)
-        };
-        self.batching_strategy
-            .calc_batch_size(max_items, thread_count) as u32
+    fn matched_item_bound_and_max(&self) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut max_len = 0usize;
+        // SAFETY: We only access table metadata.
+        let tables = unsafe { &self.world.storages().tables };
+        for id in &self.state.matched_storage_ids {
+            // SAFETY: Contiguous iteration can only process tables, so we must have a table here.
+            let len = tables[unsafe { id.table_id }].entity_count() as usize;
+            total += len;
+            if len > max_len {
+                max_len = len;
+            }
+        }
+        (total, max_len)
     }
 }
 

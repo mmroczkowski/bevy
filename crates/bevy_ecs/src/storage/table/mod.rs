@@ -601,6 +601,14 @@ impl Table {
         self.get_column(component_id)
             .and_then(Column::get_summary_tick)
     }
+
+    #[inline]
+    pub(crate) fn get_column_ticks(
+        &self,
+        component_id: ComponentId,
+    ) -> Option<&crate::change_detection::ColumnTicks> {
+        self.get_column(component_id).map(Column::get_column_ticks)
+    }
 }
 
 /// A collection of [`Table`] storages, indexed by [`TableId`]

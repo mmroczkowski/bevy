@@ -39,7 +39,8 @@ use crate::{
         NoBundleEffect,
     },
     change_detection::{
-        CheckChangeTicks, ComponentTicks, ComponentTicksMut, MaybeLocation, MutUntyped, Tick,
+        CheckChangeTicks, ComponentTicks, ComponentTicksMut, MaybeLocation, MutUntyped,
+        SummaryTickTarget, Tick,
     },
     component::{
         Component, ComponentDescriptor, ComponentId, ComponentIds, ComponentInfo, Components,
@@ -3002,7 +3003,7 @@ impl World {
                 changed_by: guard.caller.as_mut(),
                 last_run: last_change_tick,
                 this_run: change_tick,
-                summary_tick: None,
+                summary_tick: SummaryTickTarget::None,
             },
         };
 
@@ -3386,6 +3387,7 @@ impl World {
         tables.check_change_ticks(check);
         sparse_sets.check_change_ticks(check);
         non_sends.check_change_ticks(check);
+        self.components.check_change_ticks(check);
         self.entities.check_change_ticks(check);
 
         if let Some(mut schedules) = self.get_resource_mut::<Schedules>() {

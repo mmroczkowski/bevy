@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, vec::Vec};
+use alloc::{borrow::Cow, sync::Arc, vec::Vec};
 use bevy_platform::{hash::FixedHasher, sync::PoisonError};
 use bevy_ptr::OwningPtr;
 #[cfg(feature = "bevy_reflect")]
@@ -14,6 +14,7 @@ use indexmap::IndexSet;
 
 use crate::{
     archetype::ArchetypeFlags,
+    change_detection::{CheckChangeTicks, WorldComponentTicks},
     component::{
         Component, ComponentCloneBehavior, ComponentMutability, QueuedComponents,
         RequiredComponents, StorageType,
@@ -35,6 +36,7 @@ pub struct ComponentInfo {
     /// The set of components that require this components.
     /// Invariant: components in this set always appear after the components that they require.
     pub(super) required_by: IndexSet<ComponentId, FixedHasher>,
+    pub(crate) world_ticks: Arc<WorldComponentTicks>,
 }
 
 impl ComponentInfo {
@@ -109,7 +111,13 @@ impl ComponentInfo {
             hooks: Default::default(),
             required_components: Default::default(),
             required_by: Default::default(),
+            world_ticks: Arc::new(WorldComponentTicks::new()),
         }
+    }
+
+    #[inline]
+    pub(crate) fn world_ticks(&self) -> &Arc<WorldComponentTicks> {
+        &self.world_ticks
     }
 
     /// Update the given flags to include any [`ComponentHook`](crate::component::ComponentHook) registered to self
@@ -692,6 +700,12 @@ impl Components {
             .iter()
             .enumerate()
             .filter_map(|(index, info)| info.as_ref().map(|info| (ComponentId::new(index), info)))
+    }
+
+    pub(crate) fn check_change_ticks(&self, check: CheckChangeTicks) {
+        for info in self.components.iter().flatten() {
+            info.world_ticks.check_tick(check);
+        }
     }
 
     pub(crate) fn get_relationship_accessor_mut(

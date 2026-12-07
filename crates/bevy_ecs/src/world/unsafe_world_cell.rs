@@ -1369,6 +1369,7 @@ unsafe fn get_component_and_ticks(
                             .get_changed_by(component_id, location.table_row)
                             .map(|changed_by| changed_by.debug_checked_unwrap()),
                         summary_tick: table.get_summary_tick(component_id),
+                        column_ticks: table.get_column_ticks(component_id),
                     },
                 )
             })

@@ -1,5 +1,7 @@
 use crate::{
-    change_detection::{AtomicTick, CheckChangeTicks, ComponentTicks, MaybeLocation, Tick},
+    change_detection::{
+        AtomicTick, CheckChangeTicks, ColumnTicks, ComponentTicks, MaybeLocation, Tick,
+    },
     component::ComponentInfo,
     storage::{blob_array::BlobArray, thin_array_ptr::ThinArrayPtr, TableRow},
 };
@@ -29,7 +31,7 @@ pub struct Column {
     added_ticks: ThinArrayPtr<UnsafeCell<Tick>>,
     changed_ticks: ThinArrayPtr<UnsafeCell<Tick>>,
     changed_by: MaybeLocation<ThinArrayPtr<UnsafeCell<&'static Location<'static>>>>,
-    summary_tick: Option<AtomicTick>,
+    ticks: ColumnTicks,
 }
 
 impl Column {
@@ -45,14 +47,10 @@ impl Column {
             added_ticks: ThinArrayPtr::with_capacity(capacity),
             changed_ticks: ThinArrayPtr::with_capacity(capacity),
             changed_by: MaybeLocation::new_with(|| ThinArrayPtr::with_capacity(capacity)),
-            summary_tick: if component_info.summary_tick() {
-                // Set this to zero for now; when we initialize the column by
-                // inserting a component it'll be updated with the correct
-                // value.
-                Some(AtomicTick::default())
-            } else {
-                None
-            },
+            ticks: ColumnTicks::new(
+                component_info.world_ticks().clone(),
+                component_info.summary_tick(),
+            ),
         }
     }
 
@@ -199,9 +197,7 @@ impl Column {
             .map(|(changed_by, caller)| {
                 changed_by.initialize_unchecked(row.index(), UnsafeCell::new(caller));
             });
-        if let Some(summary_tick) = &self.summary_tick {
-            Self::update_summary_tick(summary_tick, tick);
-        }
+        self.ticks.mark_added(tick);
     }
 
     /// Overwrites component data to the column at given row. The previous value is dropped.
@@ -224,9 +220,7 @@ impl Column {
             .as_mut()
             .map(|changed_by| changed_by.get_unchecked_mut(row.index()).get_mut())
             .assign(caller);
-        if let Some(summary_tick) = &self.summary_tick {
-            Self::update_summary_tick(summary_tick, change_tick);
-        }
+        self.ticks.mark_changed(change_tick);
     }
 
     /// Removes the element from `src` at `src_row` and inserts it
@@ -252,23 +246,6 @@ impl Column {
         this_run: Tick,
     ) {
         debug_assert!(self.data.layout() == src.data.layout());
-
-        // Making this a cold path avoids most of the performance cost.
-        #[cold]
-        fn update_summary_tick_from_row(
-            changed_ticks: &ThinArrayPtr<UnsafeCell<Tick>>,
-            summary_tick: &AtomicTick,
-            dst_row: TableRow,
-            this_run: Tick,
-        ) {
-            // SAFETY:
-            // - Changed tick just got initialized at dst_row
-            // - There are no mutable references to the changed tick
-            let row_change_tick = unsafe { changed_ticks.get_unchecked(dst_row.index()).read() };
-            if row_change_tick.is_newer_than(summary_tick.get(), this_run) {
-                summary_tick.set(row_change_tick);
-            }
-        }
 
         // SAFETY:
         // In bounds, same layout & correct last element index as per preconditions
@@ -303,9 +280,13 @@ impl Column {
             );
         }
 
-        if let Some(summary_tick) = &self.summary_tick {
-            update_summary_tick_from_row(&self.changed_ticks, summary_tick, dst_row, this_run);
-        }
+        // SAFETY: ticks at `dst_row` were just initialized and we have exclusive access to `self`.
+        let row_added_tick = unsafe { self.added_ticks.get_unchecked(dst_row.index()).read() };
+        let row_changed_tick = unsafe { self.changed_ticks.get_unchecked(dst_row.index()).read() };
+        self.ticks.added.set_max_exclusive(row_added_tick, this_run);
+        self.ticks
+            .changed
+            .set_max_exclusive(row_changed_tick, this_run);
     }
 
     /// Calls [`Tick::check_tick`] on all of the ticks stored in this column, as
@@ -330,13 +311,7 @@ impl Column {
                 .check_tick(check);
         }
 
-        // Update the summary tick, if one is present.
-        if let Some(summary_tick) = &self.summary_tick {
-            let mut summary_tick_value = summary_tick.get();
-            if summary_tick_value.check_tick(check) {
-                summary_tick.set(summary_tick_value);
-            }
-        }
+        self.ticks.check_tick(check);
     }
 
     /// Clear all the components from this column.
@@ -519,13 +494,11 @@ impl Column {
     /// iteration.
     #[inline]
     pub fn get_summary_tick(&self) -> Option<&AtomicTick> {
-        self.summary_tick.as_ref()
+        self.ticks.public_summary_tick()
     }
 
-    /// Separate method for the sake of using `#[cold]`,
-    /// since most components won't have summary ticks.
-    #[cold]
-    fn update_summary_tick(summary_tick: &AtomicTick, tick: Tick) {
-        summary_tick.set(tick);
+    #[inline]
+    pub(crate) fn get_column_ticks(&self) -> &ColumnTicks {
+        &self.ticks
     }
 }

@@ -137,6 +137,7 @@ impl NonSendData {
                     changed: &self.changed_ticks,
                     changed_by: self.changed_by.as_ref(),
                     summary_tick: None,
+                    column_ticks: None,
                 },
             )
         })
