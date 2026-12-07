@@ -368,21 +368,43 @@ impl Measure for ImageMeasure {
 
 type UpdateImageFilter = (With<Node>, Without<crate::prelude::Text>);
 
+type UpdateImageQueryData<'a> = (
+    &'a mut ContentSize,
+    Ref<'a, ImageNode>,
+    &'a mut ImageNodeSize,
+    Ref<'a, ComputedUiRenderTargetInfo>,
+);
+
+type UpdateImageChangedFilter = (
+    UpdateImageFilter,
+    Or<(
+        Changed<ImageNode>,
+        Changed<ComputedUiRenderTargetInfo>,
+        Added<ContentSize>,
+    )>,
+);
+
 /// Updates content size of the node based on the image provided
 pub fn update_image_content_size_system(
     textures: Res<Assets<Image>>,
     atlases: Res<Assets<TextureAtlasLayout>>,
-    mut query: Query<
-        (
-            &mut ContentSize,
-            Ref<ImageNode>,
-            &mut ImageNodeSize,
-            Ref<ComputedUiRenderTargetInfo>,
-        ),
-        UpdateImageFilter,
-    >,
+    mut queries: ParamSet<(
+        Query<UpdateImageQueryData, UpdateImageFilter>,
+        Query<UpdateImageQueryData, UpdateImageChangedFilter>,
+    )>,
+    mut any_unloaded_image: Local<bool>,
 ) {
-    for (mut content_size, image, mut image_size, computed_target) in &mut query {
+    let full_scan = textures.is_changed() || atlases.is_changed() || *any_unloaded_image;
+    if full_scan {
+        *any_unloaded_image = false;
+    }
+
+    let mut process = |(mut content_size, image, mut image_size, computed_target): (
+        Mut<'_, ContentSize>,
+        Ref<'_, ImageNode>,
+        Mut<'_, ImageNodeSize>,
+        Ref<'_, ComputedUiRenderTargetInfo>,
+    )| {
         if !matches!(image.image_mode, NodeImageMode::Auto)
             || image.image.id() == TRANSPARENT_IMAGE_HANDLE.id()
         {
@@ -390,7 +412,7 @@ pub fn update_image_content_size_system(
                 // Remove any existing measure.
                 content_size.clear();
             }
-            continue;
+            return;
         }
 
         if let Some(size) =
@@ -415,6 +437,18 @@ pub fn update_image_content_size_system(
                     visual_box: image.visual_box,
                 }));
             }
+        } else {
+            *any_unloaded_image = true;
+        }
+    };
+
+    if full_scan {
+        for item in &mut queries.p0() {
+            process(item);
+        }
+    } else {
+        for item in &mut queries.p1() {
+            process(item);
         }
     }
 }

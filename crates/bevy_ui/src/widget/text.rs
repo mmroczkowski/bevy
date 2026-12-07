@@ -9,9 +9,9 @@ use bevy_ecs::{
     change_detection::DetectChanges,
     component::Component,
     entity::Entity,
-    query::With,
+    query::{Added, Changed, Or, With},
     reflect::ReflectComponent,
-    system::{Query, Res, ResMut},
+    system::{Local, ParamSet, Query, Res, ResMut},
     world::Ref,
 };
 use bevy_image::prelude::*;
@@ -285,28 +285,53 @@ impl Measure for TextMeasure {
 ///   is only able to detect that a `Text` component has changed and will regenerate the `Measure` on
 ///   color changes. This can be expensive, particularly for large blocks of text, and the [`bypass_change_detection`](bevy_ecs::change_detection::DetectChangesMut::bypass_change_detection)
 ///   method should be called when only changing the `Text`'s colors.
+type MeasureTextQueryData<'a> = (
+    Entity,
+    Ref<'a, Text>,
+    Ref<'a, TextLayout>,
+    &'a mut ContentSize,
+    &'a mut TextNodeFlags,
+    &'a mut ComputedTextBlock,
+    Ref<'a, ComputedUiRenderTargetInfo>,
+    &'a ComputedNode,
+);
+
+type MeasureTextChangedFilter = (
+    With<Node>,
+    Or<(
+        Changed<Text>,
+        Changed<TextLayout>,
+        Changed<ComputedTextBlock>,
+        Changed<TextNodeFlags>,
+        Changed<ComputedUiRenderTargetInfo>,
+        Changed<ComputedNode>,
+        Added<ContentSize>,
+    )>,
+);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes ParamSet and local pending-retry flag to skip unchanged frames."
+)]
 pub fn measure_text_system(
     fonts: Res<Assets<Font>>,
-    mut text_query: Query<
-        (
-            Entity,
-            Ref<Text>,
-            Ref<TextLayout>,
-            &mut ContentSize,
-            &mut TextNodeFlags,
-            &mut ComputedTextBlock,
-            Ref<ComputedUiRenderTargetInfo>,
-            &ComputedNode,
-        ),
-        With<Node>,
-    >,
+    mut text_queries: ParamSet<(
+        Query<MeasureTextQueryData, With<Node>>,
+        Query<MeasureTextQueryData, MeasureTextChangedFilter>,
+    )>,
     mut text_reader: TextUiReader,
     mut text_pipeline: ResMut<TextPipeline>,
     mut font_system: ResMut<FontCx>,
     mut layout_cx: ResMut<LayoutCx>,
     rem_size: Res<RemSize>,
+    mut any_pending_measure: Local<bool>,
 ) {
-    for (
+    let full_scan = *any_pending_measure || rem_size.is_changed();
+    if full_scan {
+        *any_pending_measure = false;
+    }
+
+    let mut process = |(
         entity,
         text,
         block,
@@ -315,8 +340,16 @@ pub fn measure_text_system(
         mut computed,
         computed_target,
         computed_node,
-    ) in &mut text_query
-    {
+    ): (
+        Entity,
+        Ref<'_, Text>,
+        Ref<'_, TextLayout>,
+        bevy_ecs::world::Mut<'_, ContentSize>,
+        bevy_ecs::world::Mut<'_, TextNodeFlags>,
+        bevy_ecs::world::Mut<'_, ComputedTextBlock>,
+        Ref<'_, ComputedUiRenderTargetInfo>,
+        &ComputedNode,
+    )| {
         // Note: the ComputedTextBlock::needs_rerender bool is cleared in create_text_measure().
         // 1e-5 epsilon to ignore tiny scale factor float errors
         if !(1e-5
@@ -326,7 +359,7 @@ pub fn measure_text_system(
             || text_flags.needs_measure_fn
             || content_size.is_added())
         {
-            continue;
+            return;
         }
 
         match text_pipeline.create_text_measure(
@@ -364,6 +397,7 @@ pub fn measure_text_system(
             ) => {
                 // Try again next frame
                 text_flags.needs_measure_fn = true;
+                *any_pending_measure = true;
             }
             Err(
                 e @ (TextError::FailedToAddGlyph(_)
@@ -375,6 +409,16 @@ pub fn measure_text_system(
                 panic!("Fatal error when processing text: {e}.");
             }
         };
+    };
+
+    if full_scan {
+        for item in &mut text_queries.p0() {
+            process(item);
+        }
+    } else {
+        for item in &mut text_queries.p1() {
+            process(item);
+        }
     }
 }
 
@@ -386,27 +430,50 @@ pub fn measure_text_system(
 ///
 /// [`ResMut<Assets<Image>>`](Assets<Image>) -- This system only adds new [`Image`] assets.
 /// It does not modify or observe existing ones. The exception is when adding new glyphs to a [`bevy_text::FontAtlas`].
+type TextSystemQueryData<'a> = (
+    Ref<'a, ComputedNode>,
+    &'a TextLayout,
+    &'a mut TextLayoutInfo,
+    &'a mut TextNodeFlags,
+    &'a mut ComputedTextBlock,
+    Ref<'a, FontHinting>,
+);
+
+type TextSystemChangedFilter = Or<(
+    Changed<ComputedNode>,
+    Changed<TextNodeFlags>,
+    Changed<FontHinting>,
+)>;
+
 pub fn text_system(
     mut textures: ResMut<Assets<Image>>,
     mut font_atlas_set: ResMut<FontAtlasSet>,
     mut text_pipeline: ResMut<TextPipeline>,
-    mut text_query: Query<(
-        Ref<ComputedNode>,
-        &TextLayout,
-        &mut TextLayoutInfo,
-        &mut TextNodeFlags,
-        &mut ComputedTextBlock,
-        Ref<FontHinting>,
+    mut text_queries: ParamSet<(
+        Query<TextSystemQueryData>,
+        Query<TextSystemQueryData, TextSystemChangedFilter>,
     )>,
     mut scale_cx: ResMut<ScaleCx>,
+    mut any_pending_recompute: Local<bool>,
 ) {
-    for (node, block, mut text_layout_info, mut text_flags, mut computed, hinting) in
-        &mut text_query
-    {
+    let full_scan = *any_pending_recompute;
+    if full_scan {
+        *any_pending_recompute = false;
+    }
+
+    let mut process = |(node, block, mut text_layout_info, mut text_flags, mut computed, hinting): (
+        Ref<'_, ComputedNode>,
+        &TextLayout,
+        bevy_ecs::world::Mut<'_, TextLayoutInfo>,
+        bevy_ecs::world::Mut<'_, TextNodeFlags>,
+        bevy_ecs::world::Mut<'_, ComputedTextBlock>,
+        Ref<'_, FontHinting>,
+    )| {
         if node.is_changed() || text_flags.needs_recompute || hinting.is_changed() {
             // Skip the text node if it is waiting for a new measure func
             if text_flags.needs_measure_fn {
-                continue;
+                *any_pending_recompute = true;
+                return;
             }
 
             let physical_node_size = if block.linebreak == LineBreak::NoWrap {
@@ -434,6 +501,7 @@ pub fn text_system(
                 ) => {
                     // There was an error processing the text layout, try again next frame
                     text_flags.needs_recompute = true;
+                    *any_pending_recompute = true;
                 }
                 Err(e @ TextError::FailedToGetGlyphImage(_)) => {
                     warn_once!("{e}.");
@@ -452,6 +520,16 @@ pub fn text_system(
                     text_flags.needs_recompute = false;
                 }
             }
+        }
+    };
+
+    if full_scan {
+        for item in &mut text_queries.p0() {
+            process(item);
+        }
+    } else {
+        for item in &mut text_queries.p1() {
+            process(item);
         }
     }
 }

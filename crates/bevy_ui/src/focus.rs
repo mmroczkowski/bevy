@@ -3,12 +3,13 @@ use crate::{
 };
 use bevy_camera::{visibility::InheritedVisibility, Camera, NormalizedRenderTarget, RenderTarget};
 use bevy_ecs::{
-    change_detection::DetectChangesMut,
+    change_detection::{DetectChanges, DetectChangesMut},
     entity::{ContainsEntity, Entity, EntityHashMap},
+    lifecycle::RemovedComponents,
     prelude::{Component, With},
-    query::QueryData,
+    query::{Added, Changed, Or, QueryData},
     reflect::ReflectComponent,
-    system::{Local, Query, Res},
+    system::{Local, ParamSet, Query, Res},
 };
 use bevy_input::{mouse::MouseButton, touch::Touches, ButtonInput};
 use bevy_math::Vec2;
@@ -139,6 +140,8 @@ impl Default for FocusPolicy {
 #[derive(Default)]
 pub struct State {
     entities_to_reset: SmallVec<[Entity; 1]>,
+    last_cursor_positions: EntityHashMap<Vec2>,
+    has_initialized: bool,
 }
 
 /// Main query for [`ui_focus_system`]
@@ -164,6 +167,10 @@ pub struct NodeQuery {
     deprecated,
     reason = "Should be removed after 0.20 is released when Interaction is removed."
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Checks change-detection filters before traversing the full UI stack."
+)]
 pub fn ui_focus_system(
     mut hovered_nodes: Local<Vec<Entity>>,
     mut state: Local<State>,
@@ -173,33 +180,30 @@ pub fn ui_focus_system(
     mouse_button_input: Res<ButtonInput<MouseButton>>,
     touches_input: Res<Touches>,
     ui_stack: Res<UiStack>,
-    mut node_query: Query<NodeQuery>,
+    changed_nodes: Query<
+        (),
+        Or<(
+            Changed<ComputedNode>,
+            Changed<UiGlobalTransform>,
+            Changed<InheritedVisibility>,
+            Changed<CalculatedClip>,
+            Changed<FocusPolicy>,
+            Changed<ComputedUiTargetCamera>,
+        )>,
+    >,
+    mut removed_clip: RemovedComponents<CalculatedClip>,
+    mut removed_focus_policy: RemovedComponents<FocusPolicy>,
+    mut node_queries: ParamSet<(
+        Query<NodeQuery>,
+        Query<(), Or<(Added<DeprecatedInteraction>, Added<RelativeCursorPosition>)>>,
+    )>,
 ) {
     let primary_window = primary_window.iter().next();
-
-    // reset entities that were both clicked and released in the last frame
-    for entity in state.entities_to_reset.drain(..) {
-        if let Ok(NodeQueryItem {
-            interaction: Some(mut interaction),
-            ..
-        }) = node_query.get_mut(entity)
-        {
-            *interaction = Interaction::None;
-        }
-    }
+    let any_removed = removed_clip.read().next().is_some()
+        | removed_focus_policy.read().next().is_some();
 
     let mouse_released =
         mouse_button_input.just_released(MouseButton::Left) || touches_input.any_just_released();
-    if mouse_released {
-        for node in &mut node_query {
-            if let Some(mut interaction) = node.interaction
-                && *interaction == Interaction::Pressed
-            {
-                *interaction = Interaction::None;
-            }
-        }
-    }
-
     let mouse_clicked =
         mouse_button_input.just_pressed(MouseButton::Left) || touches_input.any_just_pressed();
 
@@ -228,6 +232,52 @@ pub fn ui_focus_system(
                 .map(|cursor_position| (entity, cursor_position - viewport_position))
         })
         .collect();
+
+    let cursors_changed = camera_cursor_positions != state.last_cursor_positions;
+    if state.has_initialized
+        && state.entities_to_reset.is_empty()
+        && !mouse_released
+        && !mouse_clicked
+        && !cursors_changed
+        && ((camera_cursor_positions.is_empty() && node_queries.p1().is_empty())
+            || (!ui_stack.is_changed()
+                && !any_removed
+                && changed_nodes.is_empty()
+                && node_queries.p1().is_empty()))
+    {
+        return;
+    }
+
+    state.has_initialized = true;
+    state.last_cursor_positions = camera_cursor_positions;
+    let State {
+        ref mut entities_to_reset,
+        ref last_cursor_positions,
+        ..
+    } = *state;
+    let camera_cursor_positions = last_cursor_positions;
+    let mut node_query = node_queries.p0();
+
+    // reset entities that were both clicked and released in the last frame
+    for entity in entities_to_reset.drain(..) {
+        if let Ok(NodeQueryItem {
+            interaction: Some(mut interaction),
+            ..
+        }) = node_query.get_mut(entity)
+        {
+            *interaction = Interaction::None;
+        }
+    }
+
+    if mouse_released {
+        for node in &mut node_query {
+            if let Some(mut interaction) = node.interaction
+                && *interaction == Interaction::Pressed
+            {
+                *interaction = Interaction::None;
+            }
+        }
+    }
 
     // prepare an iterator that contains all the nodes that have the cursor in their rect,
     // from the top node to the bottom one. this will also reset the interaction to `None`
@@ -331,7 +381,7 @@ pub fn ui_focus_system(
                     // if the mouse was simultaneously released, reset this Interaction in the next
                     // frame
                     if mouse_released {
-                        state.entities_to_reset.push(node.entity);
+                        entities_to_reset.push(node.entity);
                     }
                 }
             } else if *interaction == Interaction::None {

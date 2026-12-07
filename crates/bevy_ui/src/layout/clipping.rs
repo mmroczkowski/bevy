@@ -5,14 +5,37 @@ use crate::{
 };
 use bevy_ecs::{
     entity::Entity,
-    query::Has,
+    hierarchy::{ChildOf, Children},
+    lifecycle::RemovedComponents,
+    query::{Changed, Has, Or},
     system::{Commands, Query},
 };
 
 /// Updates clipping for all nodes
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tracks all components whose change or removal can alter UI clipping."
+)]
 pub fn update_clipping_system(
     mut commands: Commands,
     root_nodes: UiRootNodes,
+    changed_inputs: Query<
+        (),
+        Or<(
+            Changed<Node>,
+            Changed<ComputedNode>,
+            Changed<UiGlobalTransform>,
+            Changed<OverrideClip>,
+            Changed<FixedNode>,
+            Changed<Children>,
+            Changed<ChildOf>,
+        )>,
+    >,
+    mut removed_override: RemovedComponents<OverrideClip>,
+    mut removed_fixed: RemovedComponents<FixedNode>,
+    mut removed_children: RemovedComponents<Children>,
+    mut removed_child_of: RemovedComponents<ChildOf>,
+    mut removed_clip: RemovedComponents<CalculatedClip>,
     mut node_query: Query<(
         &Node,
         &ComputedNode,
@@ -23,6 +46,15 @@ pub fn update_clipping_system(
     )>,
     ui_children: UiChildren,
 ) {
+    let any_removed = removed_override.read().next().is_some()
+        | removed_fixed.read().next().is_some()
+        | removed_children.read().next().is_some()
+        | removed_child_of.read().next().is_some()
+        | removed_clip.read().next().is_some();
+    if !any_removed && changed_inputs.is_empty() {
+        return;
+    }
+
     for root_node in root_nodes.iter() {
         update_clipping(
             &mut commands,
