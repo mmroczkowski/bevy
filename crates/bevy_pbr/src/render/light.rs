@@ -442,6 +442,7 @@ pub fn extract_lights(
         &mut RenderShadowMapVisibleEntities,
     )>,
     mut all_lights_found: Local<EntityHashSet>,
+    mut lights_extracted: Local<EntityHashSet>,
     mut rect_light_missing_luts_warning_emitted: Local<bool>,
     system_change_tick: SystemChangeTick,
 ) {
@@ -466,6 +467,7 @@ pub fn extract_lights(
     let point_light_texel_size = 2.0 / point_light_shadow_map.size as f32;
 
     all_lights_found.clear();
+    lights_extracted.clear();
 
     for (
         main_entity,
@@ -479,6 +481,7 @@ pub fn extract_lights(
         volumetric_light,
     ) in point_lights.iter()
     {
+        lights_extracted.insert(render_entity);
         if !view_visibility.get() {
             if let Ok(mut entity_commands) = commands.get_entity(render_entity) {
                 entity_commands.remove::<ExtractedPointLight>();
@@ -611,6 +614,7 @@ pub fn extract_lights(
         volumetric_light,
     ) in spot_lights.iter()
     {
+        lights_extracted.insert(render_entity);
         if !view_visibility.get() {
             if let Ok(mut entity_commands) = commands.get_entity(render_entity) {
                 entity_commands.remove::<ExtractedPointLight>();
@@ -754,6 +758,7 @@ pub fn extract_lights(
         sun_disk,
     ) in &directional_lights
     {
+        lights_extracted.insert(render_entity);
         if !view_visibility.get() {
             commands
                 .get_entity(render_entity)
@@ -899,6 +904,7 @@ pub fn extract_lights(
     for (main_entity, render_entity, rect_light, transform, view_visibility, maybe_render_layers) in
         &rect_lights
     {
+        lights_extracted.insert(render_entity);
         if !cfg!(feature = "area_light_luts") && !*rect_light_missing_luts_warning_emitted {
             warn!(
                 "RectLight will not work properly because the `area_light_luts` cargo feature is not enabled."
@@ -936,10 +942,13 @@ pub fn extract_lights(
     }
 
     // Clear out any shadow maps that correspond to lights that have become
-    // invisible or have their shadow mapping turned off.
+    // invisible or have their shadow mapping turned off. Lights unchanged since
+    // the last extraction are not extracted again and keep their shadow maps.
     for (render_entity, _, _) in existing_render_shadow_map_visible_entities
         .iter()
-        .filter(|(render_entity, _, _)| !all_lights_found.contains(render_entity))
+        .filter(|(render_entity, _, _)| {
+            lights_extracted.contains(render_entity) && !all_lights_found.contains(render_entity)
+        })
     {
         let Ok(mut entity_commands) = commands.get_entity(render_entity) else {
             return;
