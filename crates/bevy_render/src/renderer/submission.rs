@@ -60,8 +60,8 @@ impl FrameSubmissionHandle {
         condvar.notify_all();
     }
 
-    /// Waits until this frame's command buffers have been submitted to the GPU queue and returns
-    /// its [`wgpu::SubmissionIndex`], or `None` if no command buffers were submitted.
+    /// Waits until this frame has been submitted to the GPU queue and returns its
+    /// [`wgpu::SubmissionIndex`], or `None` if submitting it panicked.
     pub fn wait(&self) -> Option<wgpu::SubmissionIndex> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -312,7 +312,7 @@ impl SubmissionCoordinator {
                             None => FinishMode::Sequential,
                         },
                     );
-                    job.handle.complete(submission_index);
+                    job.handle.complete(Some(submission_index));
                     panic_guard.armed = false;
                     thread_sync.finish_async_submission();
                 }
@@ -332,18 +332,12 @@ impl SubmissionCoordinator {
         presents: Vec<SurfaceTexture>,
         synchronous: bool,
     ) -> FrameSubmissionHandle {
-        if commands.is_empty() && presents.is_empty() {
-            let handle = FrameSubmissionHandle::resolved(None);
-            self.sync.wait();
-            self.sync.record_sync_submission(handle.clone());
-            return handle;
-        }
-
-        if synchronous {
+        let nothing_to_finish_or_present = commands.is_empty() && presents.is_empty();
+        if synchronous || nothing_to_finish_or_present {
             self.sync.wait();
             let submission_index =
                 execute_submission(raw_queue, commands, presents, FinishMode::ComputePool);
-            let handle = FrameSubmissionHandle::resolved(submission_index);
+            let handle = FrameSubmissionHandle::resolved(Some(submission_index));
             self.sync.record_sync_submission(handle.clone());
             return handle;
         }
@@ -379,27 +373,27 @@ fn execute_submission(
     commands: Vec<PendingCommandBuffer>,
     presents: Vec<SurfaceTexture>,
     #[cfg(not(target_arch = "wasm32"))] finish_mode: FinishMode<'_>,
-) -> Option<wgpu::SubmissionIndex> {
-    let submission_index = if commands.is_empty() {
-        None
+) -> wgpu::SubmissionIndex {
+    let buffers = if commands.is_empty() {
+        Vec::new()
     } else {
-        #[cfg(feature = "trace")]
-        let buffer_count = commands.len();
         #[cfg(not(target_arch = "wasm32"))]
-        let buffers = match finish_mode {
+        let finished = match finish_mode {
             FinishMode::Sequential => finish_commands_sequential(commands),
             FinishMode::DedicatedPool(pool) => finish_commands(commands, Some(pool)),
             FinishMode::ComputePool => finish_commands(commands, None),
         };
         #[cfg(target_arch = "wasm32")]
-        let buffers = finish_commands(commands);
-        if buffers.is_empty() {
-            None
-        } else {
-            #[cfg(feature = "trace")]
-            let _span = info_span!("queue_submit", count = buffer_count).entered();
-            Some(raw_queue.submit(buffers))
-        }
+        let finished = finish_commands(commands);
+        finished
+    };
+    // A frame without command buffers is submitted too: the queue frees the staging buffers of
+    // the frame's `write_buffer` and `write_texture` calls only once a submission carries them,
+    // so frames that draw nothing would otherwise keep them until GPU memory runs out.
+    let submission_index = {
+        #[cfg(feature = "trace")]
+        let _span = info_span!("queue_submit", count = buffers.len()).entered();
+        raw_queue.submit(buffers)
     };
 
     if !presents.is_empty() {
@@ -436,7 +430,7 @@ impl SubmissionCoordinator {
         _synchronous: bool,
     ) -> FrameSubmissionHandle {
         let submission_index = execute_submission(raw_queue, commands, presents);
-        let handle = FrameSubmissionHandle::resolved(submission_index);
+        let handle = FrameSubmissionHandle::resolved(Some(submission_index));
         *self.last_submission.borrow_mut() = Some(handle.clone());
         handle
     }
