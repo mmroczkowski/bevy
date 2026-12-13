@@ -43,6 +43,7 @@ use bevy_render::material_bind_groups::{
 };
 use bevy_render::storage::GpuShaderBuffer;
 use bevy_render::sync_world::MainEntityHashSet;
+use bevy_render::system_wake::{CarriedComponentWakeAppExt, CarriedComponentWakeSystems};
 use bevy_render::view::{RenderVisibleEntities, RetainedViewEntity};
 use bevy_render::{
     mesh::RenderMesh,
@@ -336,6 +337,9 @@ where
     M::Data: PartialEq + Eq + Hash + Clone,
 {
     fn build(&self, app: &mut App) {
+        // Each of these systems serves only the entities carrying this material, so they rest
+        // while there are none.
+        let wake = app.wake_while_carried::<MeshMaterial2d<M>>();
         app.init_asset::<M>()
             .init_resource::<EntitiesNeedingSpecialization<M>>()
             .register_type::<MeshMaterial2d<M>>()
@@ -343,12 +347,16 @@ where
             .add_systems(
                 PostUpdate,
                 (
-                    mark_2d_meshes_as_changed_if_their_materials_changed::<M>.ambiguous_with_all(),
-                    check_entities_needing_specialization::<M>
+                    wake.in_post_update
+                        .gate(mark_2d_meshes_as_changed_if_their_materials_changed::<M>)
+                        .ambiguous_with_all(),
+                    wake.in_post_update
+                        .gate(check_entities_needing_specialization::<M>)
                         .after(AssetEventSystems)
                         .ambiguous_with_all(),
                 )
-                    .chain(),
+                    .chain()
+                    .after(CarriedComponentWakeSystems),
             );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
@@ -367,12 +375,19 @@ where
                 .add_systems(
                     ExtractSchedule,
                     (
-                        extract_entities_needs_specialization::<M>
+                        // `EntitiesNeedingSpecialization` holds this frame's entities only on
+                        // a frame `check_entities_needing_specialization` ran.
+                        wake.in_post_update
+                            .gate(extract_entities_needs_specialization::<M>)
                             .in_set(DirtySpecializationSystems::CheckForChanges),
-                        extract_entities_that_need_specializations_removed::<M>
+                        wake.in_post_update
+                            .gate(extract_entities_that_need_specializations_removed::<M>)
                             .in_set(DirtySpecializationSystems::CheckForRemovals),
-                        extract_mesh_materials_2d::<M>.before(extract_2d_meshes),
-                    ),
+                        wake.in_extraction
+                            .gate(extract_mesh_materials_2d::<M>)
+                            .before(extract_2d_meshes),
+                    )
+                        .after(CarriedComponentWakeSystems),
                 );
         }
     }
@@ -730,6 +745,7 @@ pub fn check_entities_needing_specialization<M>(
     >,
     mut par_local: Local<Parallel<Vec<Entity>>>,
     mut entities_needing_specialization: ResMut<EntitiesNeedingSpecialization<M>>,
+    material_carriers: Query<(), With<MeshMaterial2d<M>>>,
     mut removed_mesh_2d_components: RemovedComponents<Mesh2d>,
     mut removed_mesh_material_2d_components: RemovedComponents<MeshMaterial2d<M>>,
 ) where
@@ -744,16 +760,12 @@ pub fn check_entities_needing_specialization<M>(
         .for_each(|entity| par_local.borrow_local_mut().push(entity));
     par_local.drain_into(&mut entities_needing_specialization.changed);
 
-    // All entities that removed their `Mesh2d` or `MeshMaterial2d` components
-    // need to have their specializations removed as well.
-    //
-    // It's possible that `Mesh2d` was removed and re-added in the same frame,
-    // but we don't have to handle that situation specially here, because
-    // `specialize_material2d_meshes` processes specialization removals before
-    // additions. So, if the pipeline specialization gets spuriously removed,
-    // it'll just be immediately re-added again, which is harmless.
+    // After an idle frame the mesh reader can still see another material's
+    // removal from that frame. Replaying it could evict a reinserted mesh.
+    // The material reader covers entities that lost both components.
     for entity in removed_mesh_2d_components
         .read()
+        .filter(|entity| material_carriers.contains(*entity))
         .chain(removed_mesh_material_2d_components.read())
     {
         entities_needing_specialization.removed.push(entity);
@@ -1485,5 +1497,62 @@ pub fn mark_2d_meshes_as_changed_if_their_materials_changed<M>(
         if let Ok(mut mesh) = all_meshes_query.get_mut(entity) {
             mesh.set_changed();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy_app::{App, TaskPoolPlugin};
+    use bevy_asset::{AssetApp, AssetPlugin};
+    use bevy_mesh::{Mesh, Mesh2d};
+
+    use crate::{ColorMaterial, EntitiesNeedingSpecialization, Material2dPlugin, MeshMaterial2d};
+
+    #[test]
+    fn waking_material_preserves_a_reinserted_mesh_specialization() {
+        let mut app = App::new();
+        app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .add_plugins(Material2dPlugin::<ColorMaterial>::default());
+
+        let other_mesh = app.world_mut().spawn(Mesh2d::default()).id();
+        app.update();
+        app.world_mut()
+            .entity_mut(other_mesh)
+            .remove::<Mesh2d>()
+            .insert(Mesh2d::default());
+        app.update();
+
+        let carrier = app
+            .world_mut()
+            .spawn((
+                Mesh2d::default(),
+                MeshMaterial2d::<ColorMaterial>::default(),
+            ))
+            .id();
+        app.update();
+        let changes = app
+            .world()
+            .resource::<EntitiesNeedingSpecialization<ColorMaterial>>();
+        assert_eq!(changes.changed, [carrier]);
+        assert!(!changes.removed.contains(&other_mesh));
+
+        let removed = |app: &App| {
+            app.world()
+                .resource::<EntitiesNeedingSpecialization<ColorMaterial>>()
+                .removed
+                .clone()
+        };
+        app.world_mut().entity_mut(carrier).remove::<Mesh2d>();
+        app.update();
+        assert_eq!(removed(&app), [carrier]);
+
+        app.world_mut()
+            .entity_mut(carrier)
+            .insert(Mesh2d::default());
+        app.update();
+        app.world_mut().despawn(carrier);
+        app.update();
+        assert_eq!(removed(&app), [carrier]);
     }
 }

@@ -1,3 +1,6 @@
+use crate::system_wake::{
+    wake_extraction_while_assets_change, AssetExtractionWake, AssetExtractionWakeSystems,
+};
 use crate::{
     render_resource::AsBindGroupError, ExtractSchedule, MainWorld, Render, RenderApp,
     RenderStartup, RenderSystems, Res,
@@ -128,11 +131,20 @@ impl<A: ErasedRenderAsset, AFTER: ErasedRenderAssetDependency + 'static> Plugin
                 .add_systems(
                     RenderStartup,
                     collect_erased_render_assets_to_reextract::<A>,
-                )
-                .add_systems(
-                    ExtractSchedule,
-                    extract_erased_render_asset::<A>.in_set(AssetExtractionSystems),
                 );
+            let wake = render_app
+                .world()
+                .resource::<ExtractedAssets<A>>()
+                .wake
+                .clone();
+            wake_extraction_while_assets_change::<A::SourceAsset>(render_app, wake.clone());
+            render_app.add_systems(
+                ExtractSchedule,
+                wake.in_extraction
+                    .gate(extract_erased_render_asset::<A>)
+                    .in_set(AssetExtractionSystems)
+                    .after(AssetExtractionWakeSystems),
+            );
             AFTER::register_system(
                 render_app,
                 prepare_erased_assets::<A>
@@ -178,6 +190,9 @@ pub struct ExtractedAssets<A: ErasedRenderAsset> {
 
     /// IDs of the assets that were added this frame.
     pub added: HashSet<AssetId<A::SourceAsset>>,
+
+    /// Lets the extracting system rest on a frame that has nothing for it.
+    pub(crate) wake: AssetExtractionWake,
 }
 
 impl<A: ErasedRenderAsset> Default for ExtractedAssets<A> {
@@ -187,7 +202,17 @@ impl<A: ErasedRenderAsset> Default for ExtractedAssets<A> {
             removed: Default::default(),
             modified: Default::default(),
             added: Default::default(),
+            wake: Default::default(),
         }
+    }
+}
+
+impl<A: ErasedRenderAsset> ExtractedAssets<A> {
+    fn holds_anything(&self) -> bool {
+        !(self.extracted.is_empty()
+            && self.removed.is_empty()
+            && self.modified.is_empty()
+            && self.added.is_empty())
     }
 }
 
@@ -249,6 +274,7 @@ fn collect_erased_render_assets_to_reextract<A: ErasedRenderAsset>(
     mut commands: Commands,
     mut render_assets: ResMut<ErasedRenderAssets<A::ErasedAsset>>,
     mut prepare_next_frame: ResMut<PrepareNextFrameAssets<A>>,
+    extracted_assets: Res<ExtractedAssets<A>>,
 ) {
     let source_type_id = core::any::TypeId::of::<A::SourceAsset>();
     // ErasedRenderAssets is shared across all material types that produce
@@ -264,6 +290,7 @@ fn collect_erased_render_assets_to_reextract<A: ErasedRenderAsset>(
     });
     prepare_next_frame.assets.clear();
     if !ids.is_empty() {
+        extracted_assets.wake.again.set(true);
         commands.insert_resource(ErasedRenderAssetsToReExtract::<A> { ids });
     }
 }
@@ -345,6 +372,12 @@ pub(crate) fn extract_erased_render_asset<A: ErasedRenderAsset>(
     }
 
     cached_state.state.apply(world);
+
+    // The lists stay as this frame's until the next run empties them.
+    extracted_assets
+        .wake
+        .again
+        .set(extracted_assets.holds_anything());
 }
 
 // TODO: consider storing inside system?

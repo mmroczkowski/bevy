@@ -1,3 +1,6 @@
+use crate::system_wake::{
+    wake_extraction_while_assets_change, AssetExtractionWake, AssetExtractionWakeSystems,
+};
 use crate::{
     render_resource::AsBindGroupError, Extract, ExtractSchedule, MainWorld, Render, RenderApp,
     RenderStartup, RenderSystems, Res,
@@ -139,11 +142,20 @@ impl<A: RenderAsset, AFTER: RenderAssetDependency + 'static> Plugin
                 .init_resource::<RenderAssets<A>>()
                 .allow_ambiguous_resource::<RenderAssets<A>>()
                 .init_resource::<PrepareNextFrameAssets<A>>()
-                .add_systems(RenderStartup, collect_render_assets_to_reextract::<A>)
-                .add_systems(
-                    ExtractSchedule,
-                    extract_render_asset::<A>.in_set(AssetExtractionSystems),
-                );
+                .add_systems(RenderStartup, collect_render_assets_to_reextract::<A>);
+            let wake = render_app
+                .world()
+                .resource::<ExtractedAssets<A>>()
+                .wake
+                .clone();
+            wake_extraction_while_assets_change::<A::SourceAsset>(render_app, wake.clone());
+            render_app.add_systems(
+                ExtractSchedule,
+                wake.in_extraction
+                    .gate(extract_render_asset::<A>)
+                    .in_set(AssetExtractionSystems)
+                    .after(AssetExtractionWakeSystems),
+            );
             AFTER::register_system(
                 render_app,
                 prepare_assets::<A>
@@ -202,6 +214,9 @@ pub struct ExtractedAssets<A: RenderAsset> {
 
     /// IDs of the assets that were added this frame.
     pub added: HashSet<AssetId<A::SourceAsset>>,
+
+    /// Lets the extracting system rest on a frame that has nothing for it.
+    pub(crate) wake: AssetExtractionWake,
 }
 
 impl<A: RenderAsset> Default for ExtractedAssets<A> {
@@ -211,7 +226,17 @@ impl<A: RenderAsset> Default for ExtractedAssets<A> {
             removed: Default::default(),
             modified: Default::default(),
             added: Default::default(),
+            wake: Default::default(),
         }
+    }
+}
+
+impl<A: RenderAsset> ExtractedAssets<A> {
+    fn holds_anything(&self) -> bool {
+        !(self.extracted.is_empty()
+            && self.removed.is_empty()
+            && self.modified.is_empty()
+            && self.added.is_empty())
     }
 }
 
@@ -274,10 +299,12 @@ fn collect_render_assets_to_reextract<A: RenderAsset>(
     mut commands: Commands,
     mut render_assets: ResMut<RenderAssets<A>>,
     mut prepare_next_frame: ResMut<PrepareNextFrameAssets<A>>,
+    extracted_assets: Res<ExtractedAssets<A>>,
 ) {
     let ids: Vec<_> = render_assets.0.drain().map(|(id, _)| id).collect();
     prepare_next_frame.assets.clear();
     if !ids.is_empty() {
+        extracted_assets.wake.again.set(true);
         commands.insert_resource(RenderAssetsToReExtract::<A> { ids });
     }
 }
@@ -368,6 +395,12 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
     }
 
     cached_state.state.apply(world);
+
+    // The lists stay as this frame's until the next run empties them.
+    extracted_assets
+        .wake
+        .again
+        .set(extracted_assets.holds_anything());
 }
 
 // TODO: consider storing inside system?
@@ -586,5 +619,116 @@ impl RenderAssetBytesPerFrameLimiter {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy_app::{App, TaskPoolPlugin};
+    use bevy_asset::{Asset, AssetApp, AssetId, AssetPlugin, Assets};
+    use bevy_ecs::{
+        schedule::{ScheduleLabel, SystemSet},
+        system::SystemParamItem,
+    };
+    use bevy_extract::ExtractPlugin;
+    use bevy_reflect::TypePath;
+
+    use super::{
+        ExtractedAssets, PrepareAssetError, RenderAsset, RenderAssetBytesPerFrameLimiter,
+        RenderAssetPlugin, RenderAssets,
+    };
+    use crate::{Render, RenderApp, RenderSystems};
+
+    #[derive(Asset, TypePath, Clone)]
+    struct Source(u32);
+
+    struct Prepared(u32);
+
+    impl RenderAsset for Prepared {
+        type SourceAsset = Source;
+        type Param = ();
+
+        fn prepare_asset(
+            source_asset: Source,
+            _: AssetId<Source>,
+            (): &mut SystemParamItem<()>,
+            _: Option<&Self>,
+        ) -> Result<Self, PrepareAssetError<Source>> {
+            Ok(Self(source_asset.0))
+        }
+    }
+
+    fn prepared(app: &App, id: AssetId<Source>) -> Option<u32> {
+        app.sub_app(RenderApp)
+            .world()
+            .resource::<RenderAssets<Prepared>>()
+            .get(id)
+            .map(|prepared| prepared.0)
+    }
+
+    fn extraction_rests(app: &App) -> bool {
+        !app.sub_app(RenderApp)
+            .world()
+            .resource::<ExtractedAssets<Prepared>>()
+            .wake
+            .in_extraction
+            .is_awake()
+    }
+
+    fn update_until_extraction_rests(app: &mut App) {
+        for _ in 0..8 {
+            app.update();
+            if extraction_rests(app) {
+                return;
+            }
+        }
+        panic!("extraction never rested though no asset changed");
+    }
+
+    #[test]
+    fn extraction_rests_between_asset_changes_and_misses_none_of_them() {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            AssetPlugin::default(),
+            ExtractPlugin::<RenderApp>::new(
+                |_, _| {},
+                Render::base_schedule,
+                Render.intern(),
+                RenderSystems::ExtractCommands.intern(),
+                RenderSystems::PostCleanup.intern(),
+            ),
+        ))
+        .init_asset::<Source>();
+        let render_app = app.sub_app_mut(RenderApp);
+        render_app.update_schedule = Some(Render.intern());
+        render_app.init_resource::<RenderAssetBytesPerFrameLimiter>();
+        app.add_plugins(RenderAssetPlugin::<Prepared>::default());
+
+        let handle = app
+            .world_mut()
+            .resource_mut::<Assets<Source>>()
+            .add(Source(1));
+        let id = handle.id();
+        app.update();
+        assert_eq!(prepared(&app, id), Some(1));
+        update_until_extraction_rests(&mut app);
+        assert_eq!(prepared(&app, id), Some(1));
+
+        app.world_mut()
+            .resource_mut::<Assets<Source>>()
+            .get_mut(id)
+            .unwrap()
+            .0 = 2;
+        app.update();
+        assert_eq!(prepared(&app, id), Some(2));
+        update_until_extraction_rests(&mut app);
+        assert_eq!(prepared(&app, id), Some(2));
+
+        drop(handle);
+        app.update();
+        app.update();
+        assert_eq!(prepared(&app, id), None);
+        update_until_extraction_rests(&mut app);
     }
 }

@@ -47,6 +47,7 @@ use bevy_render::material_bind_groups::{
 use bevy_render::render_asset::{prepare_assets, RenderAssets};
 use bevy_render::storage::GpuShaderBuffer;
 use bevy_render::sync_world::MainEntityHashSet;
+use bevy_render::system_wake::{CarriedComponentWakeAppExt, CarriedComponentWakeSystems};
 use bevy_render::view::RenderVisibleEntities;
 use bevy_render::GpuResourceAppExt;
 use bevy_render::RenderStartup;
@@ -444,6 +445,9 @@ where
     M::Data: PartialEq + Eq + Hash + Clone,
 {
     fn build(&self, app: &mut App) {
+        // Each of these systems serves only the entities carrying this material, so they rest
+        // while there are none: an app has many material types and most frames use few of them.
+        let wake = app.wake_while_carried::<MeshMaterial3d<M>>();
         app.init_asset::<M>()
             .register_type::<MeshMaterial3d<M>>()
             .init_resource::<EntitiesNeedingSpecialization<M>>()
@@ -451,10 +455,15 @@ where
             .add_systems(
                 PostUpdate,
                 (
-                    mark_meshes_as_changed_if_their_materials_changed::<M>.ambiguous_with_all(),
-                    check_entities_needing_specialization::<M>.after(AssetEventSystems),
+                    wake.in_post_update
+                        .gate(mark_meshes_as_changed_if_their_materials_changed::<M>)
+                        .ambiguous_with_all(),
+                    wake.in_post_update
+                        .gate(check_entities_needing_specialization::<M>)
+                        .after(AssetEventSystems),
                 )
-                    .after(mark_3d_meshes_as_changed_if_their_assets_changed),
+                    .after(mark_3d_meshes_as_changed_if_their_assets_changed)
+                    .after(CarriedComponentWakeSystems),
             );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
@@ -465,15 +474,23 @@ where
                 .add_systems(
                     ExtractSchedule,
                     (
-                        extract_mesh_materials::<M>.in_set(MaterialExtractionSystems),
-                        early_sweep_material_instances::<M>
+                        wake.in_extraction
+                            .gate(extract_mesh_materials::<M>)
+                            .in_set(MaterialExtractionSystems),
+                        wake.in_extraction
+                            .gate(early_sweep_material_instances::<M>)
                             .after(MaterialExtractionSystems)
                             .before(late_sweep_material_instances),
-                        extract_entities_needs_specialization::<M>
+                        // `EntitiesNeedingSpecialization` holds this frame's entities only on
+                        // a frame `check_entities_needing_specialization` ran.
+                        wake.in_post_update
+                            .gate(extract_entities_needs_specialization::<M>)
                             .in_set(DirtySpecializationSystems::CheckForChanges),
-                        extract_entities_that_need_specializations_removed::<M>
+                        wake.in_post_update
+                            .gate(extract_entities_that_need_specializations_removed::<M>)
                             .in_set(DirtySpecializationSystems::CheckForRemovals),
-                    ),
+                    )
+                        .after(CarriedComponentWakeSystems),
                 );
         }
     }
@@ -924,6 +941,7 @@ pub fn check_entities_needing_specialization<M>(
     >,
     mut par_local: Local<Parallel<Vec<Entity>>>,
     mut entities_needing_specialization: ResMut<EntitiesNeedingSpecialization<M>>,
+    material_carriers: Query<(), With<MeshMaterial3d<M>>>,
     mut removed_mesh_3d_components: RemovedComponents<Mesh3d>,
     mut removed_mesh_material_3d_components: RemovedComponents<MeshMaterial3d<M>>,
 ) where
@@ -938,16 +956,12 @@ pub fn check_entities_needing_specialization<M>(
         .for_each(|entity| par_local.borrow_local_mut().push(entity));
     par_local.drain_into(&mut entities_needing_specialization.changed);
 
-    // All entities that removed their `Mesh3d` or `MeshMaterial3d` components
-    // need to have their specializations removed as well.
-    //
-    // It's possible that `Mesh3d` was removed and re-added in the same frame,
-    // but we don't have to handle that situation specially here, because
-    // `specialize_material_meshes` processes specialization removals before
-    // additions. So, if the pipeline specialization gets spuriously removed,
-    // it'll just be immediately re-added again, which is harmless.
+    // After an idle frame the mesh reader can still see another material's
+    // removal from that frame. Replaying it could evict a reinserted mesh.
+    // The material reader covers entities that lost both components.
     for entity in removed_mesh_3d_components
         .read()
+        .filter(|entity| material_carriers.contains(*entity))
         .chain(removed_mesh_material_3d_components.read())
     {
         entities_needing_specialization.removed.push(entity);
@@ -1842,5 +1856,62 @@ impl MaterialPropertiesExt for MaterialProperties {
         // So we have to disable the optimization for depth only prepass and always bind the material's bind group.
         self.get_shader(PrepassVertexShader).is_some()
             || self.get_shader(PrepassFragmentShader).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy_app::{App, TaskPoolPlugin};
+    use bevy_asset::{AssetApp, AssetPlugin};
+    use bevy_mesh::{Mesh, Mesh3d};
+
+    use crate::{EntitiesNeedingSpecialization, MaterialPlugin, MeshMaterial3d, StandardMaterial};
+
+    #[test]
+    fn waking_material_preserves_a_reinserted_mesh_specialization() {
+        let mut app = App::new();
+        app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .add_plugins(MaterialPlugin::<StandardMaterial>::default());
+
+        let other_mesh = app.world_mut().spawn(Mesh3d::default()).id();
+        app.update();
+        app.world_mut()
+            .entity_mut(other_mesh)
+            .remove::<Mesh3d>()
+            .insert(Mesh3d::default());
+        app.update();
+
+        let carrier = app
+            .world_mut()
+            .spawn((
+                Mesh3d::default(),
+                MeshMaterial3d::<StandardMaterial>::default(),
+            ))
+            .id();
+        app.update();
+        let changes = app
+            .world()
+            .resource::<EntitiesNeedingSpecialization<StandardMaterial>>();
+        assert_eq!(changes.changed, [carrier]);
+        assert!(!changes.removed.contains(&other_mesh));
+
+        let removed = |app: &App| {
+            app.world()
+                .resource::<EntitiesNeedingSpecialization<StandardMaterial>>()
+                .removed
+                .clone()
+        };
+        app.world_mut().entity_mut(carrier).remove::<Mesh3d>();
+        app.update();
+        assert_eq!(removed(&app), [carrier]);
+
+        app.world_mut()
+            .entity_mut(carrier)
+            .insert(Mesh3d::default());
+        app.update();
+        app.world_mut().despawn(carrier);
+        app.update();
+        assert_eq!(removed(&app), [carrier]);
     }
 }

@@ -80,6 +80,7 @@ pub mod sync_component {
 
     pub use bevy_extract::sync_component::SyncComponent;
 }
+pub mod system_wake;
 pub mod sync_world {
     pub type SyncToRenderWorld = bevy_extract::sync_world::SyncToSubWorld<crate::RenderApp>;
 
