@@ -32,7 +32,8 @@ use bevy_light::{
 };
 use bevy_math::{Affine3, Affine3Ext, Rect, UVec2, Vec3, Vec4};
 use bevy_mesh::{
-    skinning::SkinnedMesh, BaseMeshPipelineKey, Mesh, Mesh3d, MeshAttributeCompressionFlags,
+    skinning::{PosedSkinnedMesh, SkinnedMesh},
+    BaseMeshPipelineKey, Mesh, Mesh3d, MeshAttributeCompressionFlags,
     MeshTag, MeshVertexBufferLayoutRef, VertexAttributeDescriptor,
 };
 use bevy_platform::collections::HashSet;
@@ -202,7 +203,7 @@ impl Plugin for MeshRenderPlugin {
                 .add_systems(
                     ExtractSchedule,
                     (
-                        extract_skins,
+                        (extract_skins, extract_posed_skins).chain(),
                         extract_morphs,
                         gpu_preprocessing::clear_batched_gpu_instance_buffers::<MeshPipeline>
                             .before(MeshExtractionSystems),
@@ -1972,6 +1973,7 @@ pub fn extract_meshes_for_gpu_building(
                     Changed<NotShadowCaster>,
                     Changed<NoAutomaticBatching>,
                     Changed<NoCpuCulling>,
+                    Changed<PosedSkinnedMesh>,
                 )>,
                 Changed<VisibilityRange>,
                 Changed<SkinnedMesh>,
@@ -1992,6 +1994,7 @@ pub fn extract_meshes_for_gpu_building(
         mut removed_no_cpu_culling_query,
         mut removed_visibility_range_query,
         mut removed_skinned_mesh_query,
+        mut removed_posed_skinned_mesh_query,
         mut removed_render_layers_query,
     ): (
         Extract<RemovedComponents<PreviousGlobalTransform>>,
@@ -2006,6 +2009,7 @@ pub fn extract_meshes_for_gpu_building(
         Extract<RemovedComponents<NoCpuCulling>>,
         Extract<RemovedComponents<VisibilityRange>>,
         Extract<RemovedComponents<SkinnedMesh>>,
+        Extract<RemovedComponents<PosedSkinnedMesh>>,
         Extract<RemovedComponents<RenderLayers>>,
     ),
     all_meshes_query: Extract<Query<GpuMeshExtractionQuery>>,
@@ -2047,6 +2051,7 @@ pub fn extract_meshes_for_gpu_building(
             .chain(removed_no_cpu_culling_query.read())
             .chain(removed_visibility_range_query.read())
             .chain(removed_skinned_mesh_query.read())
+            .chain(removed_posed_skinned_mesh_query.read())
             .chain(removed_render_layers_query.read()),
     );
 

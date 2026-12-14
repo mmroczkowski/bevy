@@ -4,7 +4,9 @@ use bevy_asset::{prelude::AssetChanged, AssetId, Assets};
 use bevy_camera::visibility::ViewVisibility;
 use bevy_ecs::prelude::*;
 use bevy_math::Mat4;
-use bevy_mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
+use bevy_mesh::skinning::{
+    PosedSkinnedMesh, SkeletonPose, SkinnedMesh, SkinnedMeshInverseBindposes,
+};
 use bevy_platform::collections::HashMap;
 use bevy_render::render_resource::{Buffer, BufferDescriptor};
 use bevy_render::settings::WgpuLimits;
@@ -94,6 +96,26 @@ pub struct SkinUniforms {
     /// We use this as part of our heuristic to decide whether to use
     /// fine-grained change detection.
     total_joints: usize,
+    /// The joints of posed skins, shared by every posed skin following the
+    /// same slots of the same skeleton through the same inverse bindposes.
+    shared_posed_skins: HashMap<PosedSkinKey, SharedPosedSkin>,
+    /// The shared joints each posed skin entity uses.
+    posed_skin_keys: MainEntityHashMap<PosedSkinKey>,
+}
+
+/// What makes two posed skins' joint matrices equal.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PosedSkinKey {
+    skeleton: Entity,
+    inverse_bindposes: AssetId<SkinnedMeshInverseBindposes>,
+    joints: Box<[u16]>,
+}
+
+/// Joint matrices written once for every posed skin sharing them.
+struct SharedPosedSkin {
+    allocation: Allocation,
+    joint_count: usize,
+    users: usize,
 }
 
 pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Commands) {
@@ -126,6 +148,8 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
         allocator: Allocator::new(MAX_TOTAL_JOINTS),
         skin_uniform_info: MainEntityHashMap::default(),
         total_joints: 0,
+        shared_posed_skins: HashMap::default(),
+        posed_skin_keys: MainEntityHashMap::default(),
     };
 
     commands.insert_resource(res);
@@ -156,8 +180,8 @@ impl SkinUniforms {
 struct SkinUniformInfo {
     /// The allocation of the joints within the [`SkinUniforms::current_buffer`].
     allocation: Allocation,
-    /// The entities that comprise the joints.
-    joints: Vec<MainEntity>,
+    /// The number of joints in the allocation.
+    joint_count: usize,
 }
 
 impl SkinUniformInfo {
@@ -489,11 +513,7 @@ fn add_skin(
     // Store that allocation.
     let skin_uniform_info = SkinUniformInfo {
         allocation,
-        joints: skinned_mesh
-            .joints
-            .iter()
-            .map(|entity| MainEntity::from(*entity))
-            .collect(),
+        joint_count: skinned_mesh.joints.len(),
     };
 
     let skinned_mesh_inverse_bindposes =
@@ -531,6 +551,164 @@ fn add_skin(
         .insert(skinned_mesh_entity, skin_uniform_info);
 }
 
+/// Extracts the skins of [`PosedSkinnedMesh`]es, whose joints are slots of a
+/// skeleton's [`SkeletonPose`] rather than entities.
+///
+/// A skin is rewritten only on a frame its skeleton's pose or transform
+/// changed, and meshes of one skeleton skinned from the same slots with the
+/// same inverse bindposes share one block of joint matrices, written once.
+pub fn extract_posed_skins(
+    skin_uniforms: ResMut<SkinUniforms>,
+    changed_posed_skins: Extract<
+        Query<
+            (Entity, &ViewVisibility, &PosedSkinnedMesh),
+            Or<(
+                Changed<ViewVisibility>,
+                Changed<PosedSkinnedMesh>,
+                AssetChanged<PosedSkinnedMesh>,
+            )>,
+        >,
+    >,
+    skeletons: Extract<Query<(&SkeletonPose, &GlobalTransform)>>,
+    changed_skeletons: Extract<
+        Query<(), (With<SkeletonPose>, Or<(Changed<SkeletonPose>, Changed<GlobalTransform>)>)>,
+    >,
+    skinned_mesh_inverse_bindposes: Extract<Res<Assets<SkinnedMeshInverseBindposes>>>,
+    mut removed_posed_skins: Extract<RemovedComponents<PosedSkinnedMesh>>,
+) {
+    let skin_uniforms = skin_uniforms.into_inner();
+
+    for (skin_entity, view_visibility, posed_skin) in &changed_posed_skins {
+        let main_entity = MainEntity::from(skin_entity);
+        release_posed_skin(skin_uniforms, main_entity);
+        if !view_visibility.get() {
+            continue;
+        }
+        let key = PosedSkinKey {
+            skeleton: posed_skin.skeleton,
+            inverse_bindposes: posed_skin.inverse_bindposes.id(),
+            joints: posed_skin.joints.clone().into_boxed_slice(),
+        };
+        let shared = match skin_uniforms.shared_posed_skins.get_mut(&key) {
+            Some(shared) => {
+                shared.users += 1;
+                SkinUniformInfo {
+                    allocation: shared.allocation,
+                    joint_count: shared.joint_count,
+                }
+            }
+            None => {
+                let joint_count = posed_skin.joints.len();
+                let Some(allocation) = skin_uniforms
+                    .allocator
+                    .allocate(joint_count.div_ceil(JOINTS_PER_ALLOCATION_UNIT as usize) as u32)
+                else {
+                    error!(
+                        "Out of space for skin: {:?}. Tried to allocate space for {:?} joints.",
+                        skin_entity, joint_count
+                    );
+                    continue;
+                };
+                let skin_uniform_info = SkinUniformInfo {
+                    allocation,
+                    joint_count,
+                };
+                let offset = skin_uniform_info.offset() as usize;
+                if skin_uniforms.current_staging_buffer.len() < offset + joint_count {
+                    skin_uniforms
+                        .current_staging_buffer
+                        .resize(offset + joint_count, Mat4::IDENTITY);
+                }
+                write_posed_skin(
+                    &mut skin_uniforms.current_staging_buffer[offset..offset + joint_count],
+                    &key,
+                    skinned_mesh_inverse_bindposes.get(key.inverse_bindposes),
+                    skeletons.get(key.skeleton).ok(),
+                );
+                skin_uniforms.total_joints += joint_count;
+                skin_uniforms.shared_posed_skins.insert(
+                    key.clone(),
+                    SharedPosedSkin {
+                        allocation,
+                        joint_count,
+                        users: 1,
+                    },
+                );
+                skin_uniform_info
+            }
+        };
+        skin_uniforms.skin_uniform_info.insert(main_entity, shared);
+        skin_uniforms.posed_skin_keys.insert(main_entity, key);
+    }
+
+    if !changed_skeletons.is_empty() {
+        let SkinUniforms {
+            current_staging_buffer,
+            shared_posed_skins,
+            ..
+        } = skin_uniforms;
+        for (key, shared) in shared_posed_skins.iter() {
+            if !changed_skeletons.contains(key.skeleton) {
+                continue;
+            }
+            let offset = (shared.allocation.offset * JOINTS_PER_ALLOCATION_UNIT) as usize;
+            write_posed_skin(
+                &mut current_staging_buffer[offset..offset + shared.joint_count],
+                key,
+                skinned_mesh_inverse_bindposes.get(key.inverse_bindposes),
+                skeletons.get(key.skeleton).ok(),
+            );
+        }
+    }
+
+    for skin_entity in removed_posed_skins.read() {
+        if !changed_posed_skins.contains(skin_entity) {
+            release_posed_skin(skin_uniforms, skin_entity.into());
+        }
+    }
+}
+
+fn write_posed_skin(
+    joint_matrices: &mut [Mat4],
+    key: &PosedSkinKey,
+    inverse_bindposes: Option<&SkinnedMeshInverseBindposes>,
+    skeleton: Option<(&SkeletonPose, &GlobalTransform)>,
+) {
+    for (joint_index, joint_matrix) in joint_matrices.iter_mut().enumerate() {
+        let inverse_bindpose =
+            inverse_bindposes.and_then(|inverse_bindposes| inverse_bindposes.get(joint_index));
+        let world_from_joint = skeleton.and_then(|(pose, world_from_skeleton)| {
+            let slot = *key.joints.get(joint_index)?;
+            Some(world_from_skeleton.affine() * *pose.joints.get(usize::from(slot))?)
+        });
+        *joint_matrix = match (inverse_bindpose, world_from_joint) {
+            (Some(inverse_bindpose), Some(world_from_joint)) => world_from_joint * *inverse_bindpose,
+            _ => Mat4::IDENTITY,
+        };
+    }
+}
+
+/// Stops a posed skin using its shared joints, freeing them once no posed skin
+/// uses them.
+fn release_posed_skin(skin_uniforms: &mut SkinUniforms, skinned_mesh_entity: MainEntity) {
+    let Some(key) = skin_uniforms.posed_skin_keys.remove(&skinned_mesh_entity) else {
+        return;
+    };
+    skin_uniforms.skin_uniform_info.remove(&skinned_mesh_entity);
+    let Some(shared) = skin_uniforms.shared_posed_skins.get_mut(&key) else {
+        return;
+    };
+    shared.users -= 1;
+    if shared.users > 0 {
+        return;
+    }
+    let allocation = shared.allocation;
+    let joint_count = shared.joint_count;
+    skin_uniforms.shared_posed_skins.remove(&key);
+    skin_uniforms.allocator.free(allocation);
+    skin_uniforms.total_joints -= joint_count;
+}
+
 /// Deallocates a skin and removes it from the [`SkinUniforms`].
 fn remove_skin(skin_uniforms: &mut SkinUniforms, skinned_mesh_entity: MainEntity) {
     let Some(old_skin_uniform_info) = skin_uniforms.skin_uniform_info.remove(&skinned_mesh_entity)
@@ -544,14 +722,20 @@ fn remove_skin(skin_uniforms: &mut SkinUniforms, skinned_mesh_entity: MainEntity
         .free(old_skin_uniform_info.allocation);
 
     // Update the total number of joints.
-    skin_uniforms.total_joints -= old_skin_uniform_info.joints.len();
+    skin_uniforms.total_joints -= old_skin_uniform_info.joint_count;
 }
 
 // NOTE: The skinned joints uniform buffer has to be bound at a dynamic offset per
 // entity and so cannot currently be batched on WebGL 2.
 pub fn no_automatic_skin_batching(
     mut commands: Commands,
-    query: Query<Entity, (With<SkinnedMesh>, Without<NoAutomaticBatching>)>,
+    query: Query<
+        Entity,
+        (
+            Or<(With<SkinnedMesh>, With<PosedSkinnedMesh>)>,
+            Without<NoAutomaticBatching>,
+        ),
+    >,
     render_device: Res<RenderDevice>,
 ) {
     if !skins_use_uniform_buffers(&render_device.limits()) {

@@ -36,7 +36,8 @@ use bevy_ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::world::DeferredWorld;
 use bevy_mesh::skinning::{
-    entity_aabb_from_skinned_mesh_bounds, SkinnedMesh, SkinnedMeshInverseBindposes,
+    entity_aabb_from_posed_skinned_mesh_bounds, entity_aabb_from_skinned_mesh_bounds,
+    PosedSkinnedMesh, SkeletonPose, SkinnedMesh, SkinnedMeshInverseBindposes,
 };
 use derive_more::derive::{Deref, DerefMut};
 pub use range::*;
@@ -525,7 +526,7 @@ impl Plugin for VisibilityPlugin {
             .add_systems(
                 PostUpdate,
                 (
-                    (calculate_bounds, update_skinned_mesh_bounds)
+                    (calculate_bounds, update_skinned_mesh_bounds, update_posed_skinned_mesh_bounds)
                         .chain()
                         .in_set(CalculateBounds),
                     (
@@ -694,6 +695,61 @@ fn update_skinned_mesh_bounds(
                 &joint_entities,
                 mesh_asset,
                 &skinned_mesh,
+                inverse_bindposes_asset,
+                world_from_entity.as_deref(),
+            )
+        {
+            aabb.set_if_neq(skinned_aabb.into());
+        }
+    }
+}
+
+// Update the `Aabb` component of all posed skinned mesh entities with a
+// `DynamicSkinnedMeshBounds` component, on frames their skeleton's pose or
+// transform, their own transform, or what they skin changed.
+fn update_posed_skinned_mesh_bounds(
+    inverse_bindposes_assets: Res<Assets<SkinnedMeshInverseBindposes>>,
+    mesh_assets: Res<Assets<Mesh>>,
+    skeletons: Query<(Ref<SkeletonPose>, Ref<GlobalTransform>)>,
+    mut mesh_entities: Query<
+        (
+            &mut Aabb,
+            Ref<Mesh3d>,
+            Ref<PosedSkinnedMesh>,
+            Option<Ref<GlobalTransform>>,
+            Ref<DynamicSkinnedMeshBounds>,
+        ),
+        With<DynamicSkinnedMeshBounds>,
+    >,
+) {
+    let assets_changed = mesh_assets.is_changed() || inverse_bindposes_assets.is_changed();
+    for (mut aabb, mesh, posed_skinned_mesh, world_from_entity, bounds_marker) in
+        &mut mesh_entities
+    {
+        let Ok((pose, world_from_skeleton)) = skeletons.get(posed_skinned_mesh.skeleton) else {
+            continue;
+        };
+        let dirty = assets_changed
+            || pose.is_changed()
+            || world_from_skeleton.is_changed()
+            || mesh.is_changed()
+            || posed_skinned_mesh.is_changed()
+            || bounds_marker.is_added()
+            || aabb.is_added()
+            || world_from_entity
+                .as_ref()
+                .is_some_and(DetectChanges::is_changed);
+        if !dirty {
+            continue;
+        }
+        if let Some(inverse_bindposes_asset) =
+            inverse_bindposes_assets.get(&posed_skinned_mesh.inverse_bindposes)
+            && let Some(mesh_asset) = mesh_assets.get(&*mesh)
+            && let Ok(skinned_aabb) = entity_aabb_from_posed_skinned_mesh_bounds(
+                &world_from_skeleton,
+                &pose,
+                mesh_asset,
+                &posed_skinned_mesh,
                 inverse_bindposes_asset,
                 world_from_entity.as_deref(),
             )

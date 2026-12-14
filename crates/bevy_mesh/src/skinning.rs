@@ -29,6 +29,54 @@ impl AsAssetId for SkinnedMesh {
     }
 }
 
+/// The joint transforms of a skeleton, relative to the entity holding it.
+///
+/// A [`PosedSkinnedMesh`] skins from this array instead of from joint
+/// entities, so posing a skeleton writes one component rather than a
+/// transform for each joint, and nothing walks a hierarchy of joints.
+#[derive(Component, Debug, Default, Clone, PartialEq, Reflect)]
+#[reflect(Component, Default, Debug, Clone)]
+pub struct SkeletonPose {
+    pub joints: Vec<Affine3A>,
+}
+
+/// A skinned mesh whose joints are slots of a [`SkeletonPose`].
+///
+/// `joints[i]` is the slot of the skeleton's pose that the mesh's joint index
+/// `i` follows, so meshes may skin from any subset of a skeleton's slots.
+#[derive(Component, Debug, Clone, PartialEq, Reflect)]
+#[reflect(Component, Debug, Clone)]
+pub struct PosedSkinnedMesh {
+    pub inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
+    #[entities]
+    pub skeleton: Entity,
+    pub joints: Vec<u16>,
+}
+
+impl AsAssetId for PosedSkinnedMesh {
+    type Asset = SkinnedMeshInverseBindposes;
+
+    fn as_asset_id(&self) -> AssetId<Self::Asset> {
+        self.inverse_bindposes.id()
+    }
+}
+
+impl PosedSkinnedMesh {
+    /// The world transform of the mesh's joint `joint_index`, or `None` when
+    /// the joint or its slot does not exist.
+    #[inline]
+    pub fn world_from_joint(
+        &self,
+        joint_index: usize,
+        world_from_skeleton: &GlobalTransform,
+        pose: &SkeletonPose,
+    ) -> Option<Affine3A> {
+        let slot = *self.joints.get(joint_index)?;
+        let skeleton_from_joint = pose.joints.get(usize::from(slot))?;
+        Some(world_from_skeleton.affine() * *skeleton_from_joint)
+    }
+}
+
 #[derive(Asset, TypePath, Debug)]
 pub struct SkinnedMeshInverseBindposes(Box<[Mat4]>);
 
@@ -244,6 +292,62 @@ pub fn entity_aabb_from_skinned_mesh_bounds(
     }
 }
 
+/// Given the components of a posed skinned mesh entity, return an `Aabb3d`
+/// that encloses the skinned vertices of the mesh.
+pub fn entity_aabb_from_posed_skinned_mesh_bounds(
+    world_from_skeleton: &GlobalTransform,
+    pose: &SkeletonPose,
+    mesh: &Mesh,
+    posed_skinned_mesh: &PosedSkinnedMesh,
+    skinned_mesh_inverse_bindposes: &SkinnedMeshInverseBindposes,
+    world_from_entity: Option<&GlobalTransform>,
+) -> Result<Aabb3d, EntityAabbFromSkinnedMeshBoundsError> {
+    let Some(skinned_mesh_bounds) = mesh.skinned_mesh_bounds() else {
+        return Err(EntityAabbFromSkinnedMeshBoundsError::MissingSkinnedMeshBounds);
+    };
+
+    let mut accumulator = AabbAccumulator::new();
+
+    for (&joint_index, &modelspace_joint_aabb) in skinned_mesh_bounds.iter() {
+        let Some(joint_from_model) = skinned_mesh_inverse_bindposes
+            .get(joint_index.0 as usize)
+            .map(|&m| Affine3A::from_mat4(m))
+        else {
+            return Err(EntityAabbFromSkinnedMeshBoundsError::OutOfRangeJointIndex(
+                joint_index,
+            ));
+        };
+
+        let Some(world_from_joint) = posed_skinned_mesh.world_from_joint(
+            joint_index.0 as usize,
+            world_from_skeleton,
+            pose,
+        ) else {
+            return Err(EntityAabbFromSkinnedMeshBoundsError::OutOfRangeJointIndex(
+                joint_index,
+            ));
+        };
+
+        accumulator.add_aabb(transform_aabb(
+            modelspace_joint_aabb,
+            world_from_joint * joint_from_model,
+        ));
+    }
+
+    let Some(worldspace_entity_aabb) = accumulator.finish() else {
+        return Err(EntityAabbFromSkinnedMeshBoundsError::MissingJointEntity);
+    };
+
+    if let Some(world_from_entity) = world_from_entity {
+        Ok(transform_aabb(
+            worldspace_entity_aabb.into(),
+            world_from_entity.affine().inverse(),
+        ))
+    } else {
+        Ok(worldspace_entity_aabb)
+    }
+}
+
 // Return the smallest `Aabb3d` that encloses the transformed `JointAabb`.
 //
 // Algorithm from "Transforming Axis-Aligned Bounding Boxes", James Arvo, Graphics Gems (1990).
@@ -453,6 +557,127 @@ mod tests {
     use bevy_asset::RenderAssetUsages;
     use bevy_math::{vec3, vec3a};
     use bevy_shape::BoundingVolume;
+
+    #[test]
+    fn posed_skin_bounds_match_joint_entity_bounds() {
+        use bevy_ecs::world::World;
+        use bevy_math::Quat;
+
+        let mut mesh = Mesh::new(
+            wgpu_types::PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_JOINT_INDEX,
+            VertexAttributeValues::Uint16x4(vec![[0, 0, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0]]),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_JOINT_WEIGHT,
+            VertexAttributeValues::Float32x4(vec![
+                [1.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0, 0.0],
+            ]),
+        );
+        mesh.generate_skinned_mesh_bounds().unwrap();
+
+        let world_from_skeleton = GlobalTransform::from(
+            bevy_transform::components::Transform::from_xyz(3.0, 1.0, -2.0)
+                .with_rotation(Quat::from_rotation_y(0.7)),
+        );
+        let pose = SkeletonPose {
+            joints: vec![
+                Affine3A::from_translation(vec3(0.0, 1.0, 0.0)),
+                Affine3A::IDENTITY,
+                Affine3A::from_rotation_translation(
+                    Quat::from_rotation_z(0.4),
+                    vec3(0.5, 0.0, 0.25),
+                ),
+            ],
+        };
+        let inverse_bindposes = SkinnedMeshInverseBindposes::from(vec![
+            Mat4::IDENTITY,
+            Mat4::from_translation(vec3(-1.0, 0.0, 0.0)),
+        ]);
+
+        let mut world = World::new();
+        let joint_entities: Vec<Entity> = [0usize, 2]
+            .iter()
+            .map(|&slot| {
+                world
+                    .spawn(GlobalTransform::from(
+                        world_from_skeleton.affine() * pose.joints[slot],
+                    ))
+                    .id()
+            })
+            .collect();
+        let skinned_mesh = SkinnedMesh {
+            inverse_bindposes: Handle::default(),
+            joints: joint_entities,
+        };
+        let posed_skinned_mesh = PosedSkinnedMesh {
+            inverse_bindposes: Handle::default(),
+            skeleton: Entity::PLACEHOLDER,
+            joints: vec![0, 2],
+        };
+
+        let mut joint_transforms = world.query::<&GlobalTransform>();
+        let joint_transforms = joint_transforms.query(&world);
+        let from_entities = entity_aabb_from_skinned_mesh_bounds(
+            &joint_transforms,
+            &mesh,
+            &skinned_mesh,
+            &inverse_bindposes,
+            None,
+        )
+        .unwrap();
+        let from_pose = entity_aabb_from_posed_skinned_mesh_bounds(
+            &world_from_skeleton,
+            &pose,
+            &mesh,
+            &posed_skinned_mesh,
+            &inverse_bindposes,
+            None,
+        )
+        .unwrap();
+
+        assert!(from_pose.min.abs_diff_eq(from_entities.min, 1e-5));
+        assert!(from_pose.max.abs_diff_eq(from_entities.max, 1e-5));
+    }
+
+    #[test]
+    fn posed_skin_joint_follows_its_slot() {
+        let world_from_skeleton =
+            GlobalTransform::from(Affine3A::from_translation(vec3(0.0, 0.0, 5.0)));
+        let pose = SkeletonPose {
+            joints: vec![
+                Affine3A::IDENTITY,
+                Affine3A::from_translation(vec3(1.0, 0.0, 0.0)),
+            ],
+        };
+        let posed_skinned_mesh = PosedSkinnedMesh {
+            inverse_bindposes: Handle::default(),
+            skeleton: Entity::PLACEHOLDER,
+            joints: vec![1, 7],
+        };
+
+        assert_eq!(
+            posed_skinned_mesh.world_from_joint(0, &world_from_skeleton, &pose),
+            Some(Affine3A::from_translation(vec3(1.0, 0.0, 5.0)))
+        );
+        assert_eq!(
+            posed_skinned_mesh.world_from_joint(1, &world_from_skeleton, &pose),
+            None
+        );
+        assert_eq!(
+            posed_skinned_mesh.world_from_joint(2, &world_from_skeleton, &pose),
+            None
+        );
+    }
 
     #[test]
     fn aabb_accumulator() {
