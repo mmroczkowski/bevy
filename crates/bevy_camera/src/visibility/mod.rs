@@ -45,7 +45,7 @@ pub use render_layers::*;
 
 use bevy_app::{Plugin, PostUpdate, ValidateParentHasComponentPlugin};
 use bevy_asset::prelude::AssetChanged;
-use bevy_asset::{AssetEventSystems, Assets};
+use bevy_asset::{AssetEvent, AssetEventSystems, Assets};
 use bevy_ecs::prelude::*;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::{components::GlobalTransform, TransformSystems};
@@ -526,7 +526,11 @@ impl Plugin for VisibilityPlugin {
             .add_systems(
                 PostUpdate,
                 (
-                    (calculate_bounds, update_skinned_mesh_bounds, update_posed_skinned_mesh_bounds)
+                    (
+                        calculate_bounds,
+                        update_skinned_mesh_bounds,
+                        update_posed_skinned_mesh_bounds,
+                    )
                         .chain()
                         .in_set(CalculateBounds),
                     (
@@ -707,12 +711,17 @@ fn update_skinned_mesh_bounds(
 // Update the `Aabb` component of all posed skinned mesh entities with a
 // `DynamicSkinnedMeshBounds` component, on frames their skeleton's pose or
 // transform, their own transform, or what they skin changed.
+/// Rewrites a part's bounds only when its own skeleton, transform, mesh or skin changed: any
+/// mesh asset changing somewhere would otherwise recompute every part each frame. Parts whose mesh
+/// or inverse bindposes had not loaded yet are retried until they have.
 fn update_posed_skinned_mesh_bounds(
     inverse_bindposes_assets: Res<Assets<SkinnedMeshInverseBindposes>>,
+    mut inverse_bindposes_events: MessageReader<AssetEvent<SkinnedMeshInverseBindposes>>,
     mesh_assets: Res<Assets<Mesh>>,
     skeletons: Query<(Ref<SkeletonPose>, Ref<GlobalTransform>)>,
     mut mesh_entities: Query<
         (
+            Entity,
             &mut Aabb,
             Ref<Mesh3d>,
             Ref<PosedSkinnedMesh>,
@@ -721,15 +730,20 @@ fn update_posed_skinned_mesh_bounds(
         ),
         With<DynamicSkinnedMeshBounds>,
     >,
+    mut awaiting_assets: Local<EntityHashSet>,
 ) {
-    let assets_changed = mesh_assets.is_changed() || inverse_bindposes_assets.is_changed();
-    for (mut aabb, mesh, posed_skinned_mesh, world_from_entity, bounds_marker) in
+    let inverse_bindposes_modified = inverse_bindposes_events
+        .read()
+        .any(|event| matches!(event, AssetEvent::Modified { .. }));
+    awaiting_assets.retain(|entity| mesh_entities.contains(*entity));
+    for (entity, mut aabb, mesh, posed_skinned_mesh, world_from_entity, bounds_marker) in
         &mut mesh_entities
     {
         let Ok((pose, world_from_skeleton)) = skeletons.get(posed_skinned_mesh.skeleton) else {
             continue;
         };
-        let dirty = assets_changed
+        let dirty = inverse_bindposes_modified
+            || awaiting_assets.contains(&entity)
             || pose.is_changed()
             || world_from_skeleton.is_changed()
             || mesh.is_changed()
@@ -742,18 +756,22 @@ fn update_posed_skinned_mesh_bounds(
         if !dirty {
             continue;
         }
-        if let Some(inverse_bindposes_asset) =
-            inverse_bindposes_assets.get(&posed_skinned_mesh.inverse_bindposes)
-            && let Some(mesh_asset) = mesh_assets.get(&*mesh)
-            && let Ok(skinned_aabb) = entity_aabb_from_posed_skinned_mesh_bounds(
-                &world_from_skeleton,
-                &pose,
-                mesh_asset,
-                &posed_skinned_mesh,
-                inverse_bindposes_asset,
-                world_from_entity.as_deref(),
-            )
-        {
+        let (Some(inverse_bindposes_asset), Some(mesh_asset)) = (
+            inverse_bindposes_assets.get(&posed_skinned_mesh.inverse_bindposes),
+            mesh_assets.get(&*mesh),
+        ) else {
+            awaiting_assets.insert(entity);
+            continue;
+        };
+        awaiting_assets.remove(&entity);
+        if let Ok(skinned_aabb) = entity_aabb_from_posed_skinned_mesh_bounds(
+            &world_from_skeleton,
+            &pose,
+            mesh_asset,
+            &posed_skinned_mesh,
+            inverse_bindposes_asset,
+            world_from_entity.as_deref(),
+        ) {
             aabb.set_if_neq(skinned_aabb.into());
         }
     }
@@ -1307,6 +1325,121 @@ pub fn add_visibility_class<C>(
 mod test {
     use super::*;
     use bevy_app::prelude::*;
+
+    fn triangle_on_one_joint() -> Mesh {
+        let mut mesh = Mesh::new(
+            wgpu_types::PrimitiveTopology::TriangleList,
+            bevy_asset::RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_JOINT_INDEX,
+            bevy_mesh::VertexAttributeValues::Uint16x4(vec![[0, 0, 0, 0]; 3]),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_JOINT_WEIGHT,
+            bevy_mesh::VertexAttributeValues::Float32x4(vec![[1.0, 0.0, 0.0, 0.0]; 3]),
+        );
+        mesh.generate_skinned_mesh_bounds().unwrap();
+        mesh
+    }
+
+    const STALE_BOUNDS: Aabb = Aabb {
+        center: Vec3A::splat(-50.0),
+        half_extents: Vec3A::ZERO,
+    };
+
+    fn posed_part(app: &mut App, skeleton: Entity, mesh: bevy_asset::Handle<Mesh>) -> Entity {
+        let inverse_bindposes = app
+            .world_mut()
+            .resource_mut::<Assets<SkinnedMeshInverseBindposes>>()
+            .add(SkinnedMeshInverseBindposes::from(vec![
+                bevy_math::Mat4::IDENTITY,
+            ]));
+        app.world_mut()
+            .spawn((
+                Mesh3d(mesh),
+                PosedSkinnedMesh {
+                    inverse_bindposes,
+                    skeleton,
+                    joints: vec![0],
+                },
+                DynamicSkinnedMeshBounds,
+                STALE_BOUNDS,
+                GlobalTransform::IDENTITY,
+            ))
+            .id()
+    }
+
+    fn app_with_a_skeleton() -> (App, Entity) {
+        let mut app = App::new();
+        app.insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<SkinnedMeshInverseBindposes>::default())
+            .add_message::<AssetEvent<SkinnedMeshInverseBindposes>>()
+            .add_systems(Update, update_posed_skinned_mesh_bounds);
+        let skeleton = app
+            .world_mut()
+            .spawn((
+                SkeletonPose {
+                    joints: vec![bevy_math::Affine3A::IDENTITY],
+                },
+                GlobalTransform::IDENTITY,
+            ))
+            .id();
+        (app, skeleton)
+    }
+
+    #[test]
+    fn posed_bounds_ignore_other_meshes_changing_and_follow_their_pose() {
+        let (mut app, skeleton) = app_with_a_skeleton();
+        let mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(triangle_on_one_joint());
+        let part = posed_part(&mut app, skeleton, mesh);
+        app.update();
+        assert_ne!(*app.world().get::<Aabb>(part).unwrap(), STALE_BOUNDS);
+
+        *app.world_mut().get_mut::<Aabb>(part).unwrap() = STALE_BOUNDS;
+        let other = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(triangle_on_one_joint());
+        app.world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .get_mut(&other)
+            .unwrap();
+        app.update();
+        assert_eq!(*app.world().get::<Aabb>(part).unwrap(), STALE_BOUNDS);
+
+        app.world_mut()
+            .get_mut::<SkeletonPose>(skeleton)
+            .unwrap()
+            .joints[0] = bevy_math::Affine3A::from_translation(bevy_math::vec3(0.0, 2.0, 0.0));
+        app.update();
+        let bounds = *app.world().get::<Aabb>(part).unwrap();
+        assert!(bounds.min().y >= 2.0 - 1e-5, "{bounds:?}");
+    }
+
+    #[test]
+    fn posed_bounds_wait_for_a_mesh_still_loading() {
+        let (mut app, skeleton) = app_with_a_skeleton();
+        let loading = app.world().resource::<Assets<Mesh>>().reserve_handle();
+        let part = posed_part(&mut app, skeleton, loading.clone());
+        app.update();
+        app.update();
+        assert_eq!(*app.world().get::<Aabb>(part).unwrap(), STALE_BOUNDS);
+
+        app.world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .insert(loading.id(), triangle_on_one_joint())
+            .unwrap();
+        app.update();
+        assert_ne!(*app.world().get::<Aabb>(part).unwrap(), STALE_BOUNDS);
+    }
 
     #[test]
     fn visibility_propagation() {
@@ -1879,6 +2012,11 @@ mod test {
         app.world_mut().entity_mut(ent).insert(Visibility::Hidden);
         app.update();
         assert!(app.world().resource::<CpuCullingThrottle>().should_cull());
-        assert!(!app.world().entity(ent).get::<ViewVisibility>().unwrap().get());
+        assert!(!app
+            .world()
+            .entity(ent)
+            .get::<ViewVisibility>()
+            .unwrap()
+            .get());
     }
 }
