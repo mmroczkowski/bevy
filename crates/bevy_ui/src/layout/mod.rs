@@ -11,8 +11,8 @@ use bevy_ecs::{
     entity::{Entity, EntityHashSet},
     hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponents,
-    query::{Added, Has, With},
-    system::{Query, Res, ResMut},
+    query::{Added, Changed, Has, Or, With},
+    system::{Local, ParamSet, Query, Res, ResMut},
     world::Ref,
 };
 
@@ -100,21 +100,77 @@ pub fn sync_font_size_to_em_size(
     }
 }
 
+/// The layout root a node is laid out under: its nearest fixed ancestor, itself included, or the
+/// top of its UI hierarchy.
+fn layout_root_of(
+    entity: Entity,
+    ui_children: &UiChildren,
+    fixed_nodes_query: &Query<Entity, (With<FixedNode>, With<ChildOf>)>,
+) -> Entity {
+    let mut current = entity;
+    while !fixed_nodes_query.contains(current) {
+        let Some(parent) = ui_children.get_parent(current) else {
+            break;
+        };
+        current = parent;
+    }
+    current
+}
+
 /// Updates the UI's layout tree, computes the new layout geometry and then updates the sizes and transforms of all the UI nodes.
+///
+/// Only the layout roots under which a node, its hierarchy or an input of its geometry changed
+/// are laid out again; the others keep the geometry they were given last.
 pub fn ui_layout_system(
     mut ui_surface: ResMut<UiSurface>,
     ui_root_node_query: UiRootNodes,
     fixed_nodes_query: Query<Entity, (With<FixedNode>, With<ChildOf>)>,
     ui_children: UiChildren,
-    mut node_query: Query<(
-        Entity,
-        Ref<Node>,
-        Ref<EmSize>,
-        &mut ContentSize,
-        Ref<ComputedUiRenderTargetInfo>,
+    mut layout_nodes: ParamSet<(
+        Query<(
+            Entity,
+            Ref<Node>,
+            Ref<EmSize>,
+            &mut ContentSize,
+            Ref<ComputedUiRenderTargetInfo>,
+        )>,
+        Query<
+            Entity,
+            (
+                With<Node>,
+                Or<(
+                    Changed<Node>,
+                    Changed<ContentSize>,
+                    Changed<EmSize>,
+                    Changed<ComputedUiRenderTargetInfo>,
+                )>,
+            ),
+        >,
     )>,
     added_node_query: Query<(), Added<Node>>,
     added_fixed_node_query: Query<Entity, Added<FixedNode>>,
+    (changed_geometry_input_query, changed_children_query): (
+        Query<
+            Entity,
+            (
+                With<Node>,
+                Or<(
+                    Changed<UiTransform>,
+                    Changed<ScrollPosition>,
+                    Changed<Outline>,
+                    Changed<LayoutConfig>,
+                    Changed<IgnoreScroll>,
+                )>,
+            ),
+        >,
+        Query<Entity, (With<Node>, Changed<Children>)>,
+    ),
+    (mut removed_outlines, mut removed_layout_configs, mut removed_ignore_scrolls): (
+        RemovedComponents<Outline>,
+        RemovedComponents<LayoutConfig>,
+        RemovedComponents<IgnoreScroll>,
+    ),
+    (mut laid_out_roots, mut dirty_roots): (Local<EntityHashSet>, Local<EntityHashSet>),
     mut node_update_query: Query<(
         &mut ComputedNode,
         &UiTransform,
@@ -145,28 +201,45 @@ pub fn ui_layout_system(
     // `Val::Rem` resolves from rem size so need to recalc when this changes
     let rem_size_changed = rem_size.is_changed();
 
-    // Sync Node and ContentSize to Taffy for all nodes
-    node_query.iter_mut().for_each(
-        |(entity, node, em_size, mut content_size, computed_target)| {
-            if computed_target.is_changed()
-                || node.is_changed()
-                || content_size.is_changed()
-                || rem_size_changed
-                || em_size.is_changed()
-            {
-                let layout_context = LayoutContext::new(
-                    computed_target.scale_factor,
-                    computed_target.physical_size.as_vec2(),
-                    *em_size,
-                    *rem_size,
-                );
-                if content_size.is_changed() && content_size.measure.is_none() {
-                    ui_surface.try_remove_node_context(entity);
-                }
-                let measure = content_size.bypass_change_detection().measure.take();
-                ui_surface.upsert_node(&layout_context, entity, &node, measure);
-            }
-        },
+    let mut changed_nodes: Vec<Entity> = Vec::new();
+
+    // Sync Node and ContentSize to Taffy for the nodes they changed on
+    let synced_nodes: Vec<Entity> = if rem_size_changed {
+        layout_nodes
+            .p0()
+            .iter()
+            .map(|(entity, ..)| entity)
+            .collect()
+    } else {
+        layout_nodes.p1().iter().collect()
+    };
+    let mut node_query = layout_nodes.p0();
+    for entity in synced_nodes {
+        let Ok((entity, node, em_size, mut content_size, computed_target)) =
+            node_query.get_mut(entity)
+        else {
+            continue;
+        };
+        let layout_context = LayoutContext::new(
+            computed_target.scale_factor,
+            computed_target.physical_size.as_vec2(),
+            *em_size,
+            *rem_size,
+        );
+        if content_size.is_changed() && content_size.measure.is_none() {
+            ui_surface.try_remove_node_context(entity);
+        }
+        let measure = content_size.bypass_change_detection().measure.take();
+        ui_surface.upsert_node(&layout_context, entity, &node, measure);
+        changed_nodes.push(entity);
+    }
+    changed_nodes.extend(
+        changed_geometry_input_query
+            .iter()
+            .chain(changed_children_query.iter())
+            .chain(removed_outlines.read())
+            .chain(removed_layout_configs.read())
+            .chain(removed_ignore_scrolls.read()),
     );
 
     // update and remove children
@@ -174,6 +247,7 @@ pub fn ui_layout_system(
     {
         for entity in removed_children.read() {
             ui_surface.try_remove_children(entity);
+            changed_nodes.push(entity);
         }
     }
 
@@ -192,6 +266,7 @@ pub fn ui_layout_system(
 
         for entity in removed_children.read() {
             ui_surface.try_remove_children(entity);
+            changed_nodes.push(entity);
             if ghost_node_query.contains(entity)
                 && let Some(parent) = ui_children.get_parent(entity)
             {
@@ -201,18 +276,42 @@ pub fn ui_layout_system(
     }
 
     // clean up removed nodes after syncing children to avoid potential panic (invalid SlotMap key used)
-    ui_surface.remove_entities(
-        removed_nodes
-            .read()
-            .filter(|entity| !node_query.contains(*entity)),
-    );
+    let removed_node_entities: Vec<Entity> = removed_nodes
+        .read()
+        .filter(|entity| !node_query.contains(*entity))
+        .collect();
+    changed_nodes.extend(removed_node_entities.iter().copied());
+    ui_surface.remove_entities(removed_node_entities);
 
     let fixed_node_changes = added_fixed_node_query
         .iter()
         .chain(removed_fixed_nodes.read())
         .collect::<EntityHashSet>();
+    for &entity in &fixed_node_changes {
+        changed_nodes.push(entity);
+        changed_nodes.extend(ui_children.get_parent(entity));
+    }
+    #[cfg(feature = "ghost_nodes")]
+    changed_nodes.extend(ui_surface.dirty_ghost_children_scratch.iter().copied());
+
+    dirty_roots.clear();
+    dirty_roots.extend(
+        changed_nodes
+            .into_iter()
+            .map(|entity| layout_root_of(entity, &ui_children, &fixed_nodes_query)),
+    );
+
+    let roots: EntityHashSet = ui_root_node_query
+        .iter()
+        .chain(fixed_nodes_query.iter())
+        .collect();
+    dirty_roots.extend(roots.difference(&laid_out_roots).copied());
+    *laid_out_roots = roots;
 
     for ui_root_entity in ui_root_node_query.iter().chain(fixed_nodes_query.iter()) {
+        if !rem_size_changed && !dirty_roots.contains(&ui_root_entity) {
+            continue;
+        }
         fn update_children_recursively(
             ui_surface: &mut UiSurface,
             ui_children: &UiChildren,
@@ -613,6 +712,49 @@ mod tests {
         ));
 
         app
+    }
+
+    fn root_with_a_child(world: &mut World, child_width: f32) -> (Entity, Entity) {
+        let root = world.spawn(Node::default()).id();
+        let child = world
+            .spawn(Node {
+                width: Val::Px(child_width),
+                height: Val::Px(10.),
+                ..default()
+            })
+            .id();
+        world.entity_mut(root).add_child(child);
+        (root, child)
+    }
+
+    #[test]
+    fn only_the_roots_under_which_something_changed_are_laid_out_again() {
+        let mut app = setup_ui_test_app();
+        let (_, changed_child) = root_with_a_child(app.world_mut(), 40.);
+        let (untouched_root, untouched_child) = root_with_a_child(app.world_mut(), 60.);
+        app.update();
+        let size_of =
+            |app: &App, entity: Entity| app.world().get::<ComputedNode>(entity).unwrap().size;
+        assert_eq!(size_of(&app, untouched_child), Vec2::new(60., 10.));
+
+        app.world_mut()
+            .get_mut::<ComputedNode>(untouched_child)
+            .unwrap()
+            .size = Vec2::splat(-1.);
+        app.world_mut()
+            .get_mut::<Node>(changed_child)
+            .unwrap()
+            .width = Val::Px(80.);
+        app.update();
+        assert_eq!(size_of(&app, changed_child), Vec2::new(80., 10.));
+        assert_eq!(size_of(&app, untouched_child), Vec2::splat(-1.));
+
+        app.world_mut()
+            .get_mut::<UiTransform>(untouched_root)
+            .unwrap()
+            .translation = Val2::px(5., 0.);
+        app.update();
+        assert_eq!(size_of(&app, untouched_child), Vec2::new(60., 10.));
     }
 
     #[test]
