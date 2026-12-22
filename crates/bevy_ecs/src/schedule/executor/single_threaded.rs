@@ -58,8 +58,6 @@ impl SystemExecutor for SingleThreadedExecutor {
         error_handler: ErrorHandler,
     ) {
         let mut any_skipped = false;
-        #[cfg(feature = "std")]
-        let catch_panics = !crate::error::is_default_panic_resuming_handler(error_handler);
         // If stepping is enabled, make sure we skip those systems that should
         // not be run.
         #[cfg(feature = "bevy_debug_stepping")]
@@ -96,8 +94,6 @@ impl SystemExecutor for SingleThreadedExecutor {
                     error_handler,
                     system,
                     true,
-                    #[cfg(feature = "std")]
-                    catch_panics,
                 );
 
                 if !set_conditions_met {
@@ -119,8 +115,6 @@ impl SystemExecutor for SingleThreadedExecutor {
                     error_handler,
                     system,
                     false,
-                    #[cfg(feature = "std")]
-                    catch_panics,
                 );
                 should_run &= system_conditions_met;
             }
@@ -138,17 +132,11 @@ impl SystemExecutor for SingleThreadedExecutor {
             }
 
             if is_apply_deferred(&**system) {
-                self.apply_deferred(
-                    schedule,
-                    world,
-                    error_handler,
-                    #[cfg(feature = "std")]
-                    catch_panics,
-                );
+                self.apply_deferred(schedule, world, error_handler);
                 continue;
             }
 
-            let mut f = |system: &mut _| {
+            let f = |system: &mut _| {
                 if let Err(RunSystemError::Failed(err)) =
                     __rust_begin_short_backtrace::run_without_applying_deferred(system, world)
                 {
@@ -163,15 +151,14 @@ impl SystemExecutor for SingleThreadedExecutor {
             };
 
             #[cfg(feature = "std")]
-            if catch_panics {
+            {
                 handle_unwind(f, system, error_handler, "System panicked");
-            } else {
-                f(system);
             }
 
             #[cfg(not(feature = "std"))]
             {
-                f(system);
+                let mut f = f;
+                (f)(system);
             }
 
             if system.has_deferred() {
@@ -180,13 +167,7 @@ impl SystemExecutor for SingleThreadedExecutor {
         }
 
         if self.apply_final_deferred {
-            self.apply_deferred(
-                schedule,
-                world,
-                error_handler,
-                #[cfg(feature = "std")]
-                catch_panics,
-            );
+            self.apply_deferred(schedule, world, error_handler);
         }
         self.evaluated_sets.clear();
         if any_skipped {
@@ -217,7 +198,6 @@ impl SingleThreadedExecutor {
         schedule: &mut SystemSchedule,
         world: &mut World,
         error_handler: ErrorHandler,
-        #[cfg(feature = "std")] catch_panics: bool,
     ) {
         if self.unapplied_systems.is_clear() {
             return;
@@ -231,15 +211,13 @@ impl SingleThreadedExecutor {
             }
 
             #[cfg(feature = "std")]
-            if catch_panics {
+            {
                 handle_unwind(
                     |system| system.apply_deferred(world),
                     system,
                     error_handler,
                     "Encountered a panic while applying system buffers",
                 );
-            } else {
-                system.apply_deferred(world);
             }
         }
 
@@ -253,7 +231,6 @@ fn evaluate_and_fold_conditions(
     error_handler: ErrorHandler,
     for_system: &ScheduleSystem,
     on_set: bool,
-    #[cfg(feature = "std")] catch_panics: bool,
 ) -> bool {
     #[cfg(feature = "hotpatching")]
     let hotpatch_tick = world
@@ -296,12 +273,8 @@ fn evaluate_and_fold_conditions(
                 f(condition)
             };
             #[cfg(feature = "std")]
-            let result = if catch_panics {
-                handle_unwind_in_run_condition(f, condition, for_system, on_set, error_handler)
-            } else {
-                let mut f = f;
-                f(condition)
-            };
+            let result =
+                handle_unwind_in_run_condition(f, condition, for_system, on_set, error_handler);
             result
         })
         .fold(true, |acc, res| acc && res)
