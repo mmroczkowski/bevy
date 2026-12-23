@@ -572,6 +572,14 @@ mod parallel {
                 }
             },
         );
+        // One batch goes to one worker, so sharing it out would only wake threads.
+        let propagates_on_this_thread = queue
+            .local_queue
+            .iter_mut()
+            .map(|outbox| outbox.len())
+            .sum::<usize>()
+            <= WorkQueue::CHUNK_SIZE;
+
         // Send all tasks in thread local outboxes *after* roots are processed to reduce the total
         // number of channel sends by avoiding sending partial batches.
         queue.send_batches();
@@ -586,6 +594,11 @@ mod parallel {
             } else {
                 return; // No work, don't bother spawning any tasks
             }
+        }
+
+        if propagates_on_this_thread {
+            propagation_worker(&queue, &nodes, &static_optimizations);
+            return;
         }
 
         // Spawn workers on the task pool to recursively propagate the hierarchy in parallel.
