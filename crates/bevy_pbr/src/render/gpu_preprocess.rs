@@ -493,6 +493,14 @@ type WithAnyPrepass = Or<(
     With<DeferredPrepass>,
 )>;
 
+/// [`early_prepass_build_indirect_parameters`] runs if any view matches this.
+type RunsEarlyPrepassBuild = (
+    With<PreprocessBindGroups>,
+    Without<SkipGpuPreprocess>,
+    Without<NoIndirectDrawing>,
+    Or<(WithAnyPrepass, With<ShadowView>)>,
+);
+
 impl Plugin for GpuMeshPreprocessPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "mesh_preprocess.wesl");
@@ -548,12 +556,8 @@ impl Plugin for GpuMeshPreprocessPlugin {
                         allocate_uniforms,
                         unpack_bins,
                         early_gpu_preprocess,
-                        early_prepass_build_indirect_parameters.run_if(any_match_filter::<(
-                            With<PreprocessBindGroups>,
-                            Without<SkipGpuPreprocess>,
-                            Without<NoIndirectDrawing>,
-                            Or<(WithAnyPrepass, With<ShadowView>)>,
-                        )>),
+                        early_prepass_build_indirect_parameters
+                            .run_if(any_match_filter::<RunsEarlyPrepassBuild>),
                     )
                         .chain()
                         .before(early_prepass),
@@ -1217,8 +1221,20 @@ pub fn main_build_indirect_parameters(
     pipeline_cache: Res<PipelineCache>,
     indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
     build_indirect_parameters_uniform_indices: Res<BuildIndirectParametersMetadata>,
+    views_that_run_early_build: Query<(), RunsEarlyPrepassBuild>,
+    views_with_occlusion_culling: Query<(), With<OcclusionCulling>>,
     mut ctx: RenderContext,
 ) {
+    // Without occlusion culling there are no late meshes, so the build of the
+    // early prepass, which covers all phases of this view, already wrote what
+    // this one would.
+    if views_with_occlusion_culling.is_empty()
+        && !views_that_run_early_build.is_empty()
+        && preprocess_pipelines.early_phase.is_loaded(&pipeline_cache)
+    {
+        return;
+    }
+
     run_build_indirect_parameters(
         &mut ctx,
         current_view.into_inner().retained_view_entity,
