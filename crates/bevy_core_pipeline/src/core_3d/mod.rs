@@ -87,9 +87,9 @@ use crate::{
     },
     prepass::{
         AlphaMask3dPrepass, DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass,
-        DepthPrepassDoubleBuffer, MotionVectorPrepass, NormalPrepass, Opaque3dPrepass,
-        OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey, ViewPrepassTextures,
-        MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
+        DepthPrepassDoubleBuffer, MotionVectorPrepass, NoDepthPrepassCopy, NormalPrepass,
+        Opaque3dPrepass, OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey,
+        ViewPrepassTextures, MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
     },
     schedule::Core3d,
     skybox::SkyboxPlugin,
@@ -551,7 +551,7 @@ pub fn extract_camera_prepass_phase(
                 RenderEntity,
                 &Camera,
                 Has<NoIndirectDrawing>,
-                Has<DepthPrepass>,
+                (Has<DepthPrepass>, Has<NoDepthPrepassCopy>),
                 Has<NormalPrepass>,
                 Has<MotionVectorPrepass>,
                 Has<DeferredPrepass>,
@@ -571,7 +571,7 @@ pub fn extract_camera_prepass_phase(
         entity,
         camera,
         no_indirect_drawing,
-        depth_prepass,
+        (depth_prepass, no_depth_prepass_copy),
         normal_prepass,
         motion_vector_prepass,
         deferred_prepass,
@@ -625,6 +625,12 @@ pub fn extract_camera_prepass_phase(
             camera_commands.insert(DepthPrepass);
         } else {
             camera_commands.remove::<DepthPrepass>();
+        }
+
+        if no_depth_prepass_copy {
+            camera_commands.insert(NoDepthPrepassCopy);
+        } else {
+            camera_commands.remove::<NoDepthPrepassCopy>();
         }
 
         if normal_prepass {

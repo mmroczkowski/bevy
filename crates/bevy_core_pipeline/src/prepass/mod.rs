@@ -64,6 +64,13 @@ pub const MOTION_VECTOR_PREPASS_FORMAT: TextureFormat = TextureFormat::Rg16Float
 #[reflect(Component, Default, Clone)]
 pub struct DepthPrepass;
 
+/// Leaves the values of a [`DepthPrepass`] out of its texture available to the main pass, which
+/// keeps those of an earlier frame. The copy takes the GPU about as long as drawing over the whole
+/// screen, so a camera may carry this while nothing drawn for it reads that texture.
+#[derive(Component, Default, Reflect, Clone)]
+#[reflect(Component, Default, Clone)]
+pub struct NoDepthPrepassCopy;
+
 /// If added to a [`bevy_camera::Camera3d`] then vertex world normals will be copied to a separate texture available to the main pass.
 /// Normals will have normal map textures already applied.
 #[derive(Component, Default, Reflect, Clone)]

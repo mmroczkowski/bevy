@@ -18,8 +18,8 @@ use crate::prepass::background_motion_vectors::{
 };
 
 use super::{
-    AlphaMask3dPrepass, DeferredPrepass, Opaque3dPrepass, PreviousViewUniformOffset,
-    ViewPrepassTextures,
+    AlphaMask3dPrepass, DeferredPrepass, NoDepthPrepassCopy, Opaque3dPrepass,
+    PreviousViewUniformOffset, ViewPrepassTextures,
 };
 
 /// Type alias for the prepass view query.
@@ -32,7 +32,7 @@ type PrepassViewQueryData = (
         &'static ViewUniformOffset,
     ),
     (
-        Option<&'static DeferredPrepass>,
+        (Has<DeferredPrepass>, Has<NoDepthPrepassCopy>),
         Option<&'static BackgroundMotionVectorsPipelineId>,
         Option<&'static BackgroundMotionVectorsBindGroup>,
         Option<&'static PreviousViewUniformOffset>,
@@ -53,7 +53,7 @@ pub fn early_prepass(
     let (
         (camera, extracted_view, view_depth_texture, view_prepass_textures, view_uniform_offset),
         (
-            deferred_prepass,
+            (deferred_prepass, no_depth_copy),
             background_motion_vectors_pipeline,
             background_motion_vectors_bind_group,
             view_prev_uniform_offset,
@@ -70,7 +70,7 @@ pub fn early_prepass(
         view_depth_texture,
         view_prepass_textures,
         view_uniform_offset,
-        deferred_prepass,
+        !deferred_prepass && !no_depth_copy,
         background_motion_vectors_pipeline,
         background_motion_vectors_bind_group,
         view_prev_uniform_offset,
@@ -95,7 +95,7 @@ pub fn late_prepass(
     let (
         (camera, extracted_view, view_depth_texture, view_prepass_textures, view_uniform_offset),
         (
-            deferred_prepass,
+            (deferred_prepass, no_depth_copy),
             background_motion_vectors_pipeline,
             background_motion_vectors_bind_group,
             view_prev_uniform_offset,
@@ -116,7 +116,7 @@ pub fn late_prepass(
         view_depth_texture,
         view_prepass_textures,
         view_uniform_offset,
-        deferred_prepass,
+        !deferred_prepass && !no_depth_copy,
         background_motion_vectors_pipeline,
         background_motion_vectors_bind_group,
         view_prev_uniform_offset,
@@ -142,7 +142,7 @@ fn run_prepass_system(
     view_depth_texture: &ViewDepthStencilTexture,
     view_prepass_textures: &ViewPrepassTextures,
     view_uniform_offset: &ViewUniformOffset,
-    deferred_prepass: Option<&DeferredPrepass>,
+    copies_depth: bool,
     background_motion_vectors_pipeline: Option<&BackgroundMotionVectorsPipelineId>,
     background_motion_vectors_bind_group: Option<&BackgroundMotionVectorsBindGroup>,
     view_prev_uniform_offset: Option<&PreviousViewUniformOffset>,
@@ -242,9 +242,7 @@ fn run_prepass_system(
     pass_span.end(&mut render_pass);
     drop(render_pass);
 
-    if deferred_prepass.is_none()
-        && let Some(prepass_depth_texture) = &view_prepass_textures.depth
-    {
+    if copies_depth && let Some(prepass_depth_texture) = &view_prepass_textures.depth {
         // TODO: Copy depth texture fails for WebGL2, https://github.com/bevyengine/bevy/issues/9710
         ctx.command_encoder().copy_texture_to_texture(
             view_depth_texture.texture().as_image_copy(),
