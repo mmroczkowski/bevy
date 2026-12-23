@@ -942,6 +942,16 @@ where
         index
     }
 
+    /// Pushes all the given values to the buffer.
+    ///
+    /// Like [`Self::push_init`], this method panics in debug mode if
+    /// [`Self::push_multiple_uninit`] has been called since the last call to
+    /// [`Self::clear`].
+    pub fn extend_init(&mut self, values: impl IntoIterator<Item = T>) {
+        debug_assert_eq!(self.uninit_element_count, 0);
+        self.values.extend(values);
+    }
+
     /// Pushes the given number of uninitialized elements to the end of the list
     /// and returns the index of the first such element that was pushed.
     ///

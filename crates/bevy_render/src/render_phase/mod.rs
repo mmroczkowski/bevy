@@ -45,7 +45,7 @@ use wgpu::{BufferUsages, Features};
 
 use crate::batching::gpu_preprocessing::{
     GpuBinMetadata, GpuPreprocessingMode, GpuPreprocessingSupport, PhaseBatchedInstanceBuffers,
-    PhaseIndirectParametersBuffers,
+    PhaseIndirectParametersBuffers, PreprocessWorkItem,
 };
 use crate::render_resource::{RawBufferVec, UninitBufferVec};
 use crate::renderer::{RenderDevice, RenderQueue};
@@ -91,6 +91,26 @@ use smallvec::SmallVec;
 pub struct ViewBinnedRenderPhases<BPI>(pub HashMap<RetainedViewEntity, BinnedRenderPhase<BPI>>)
 where
     BPI: BinnedPhaseItem;
+
+/// The most multidrawable mesh instances in all views of a phase whose bins the
+/// CPU unpacks. The passes that unpack them on the GPU cost it more than the
+/// work itself in small scenes.
+const MOST_INSTANCES_UNPACKED_ON_CPU: usize = 32_768;
+
+impl<BPI> ViewBinnedRenderPhases<BPI>
+where
+    BPI: BinnedPhaseItem,
+{
+    /// Whether the CPU does the work of the `allocate_uniforms` and
+    /// `unpack_bins` shaders for this phase this frame.
+    pub(crate) fn unpacks_bins_on_cpu(&self) -> bool {
+        self.values()
+            .flat_map(|phase| phase.multidrawable_meshes.values())
+            .map(|batch_set| batch_set.instance_count as usize)
+            .sum::<usize>()
+            <= MOST_INSTANCES_UNPACKED_ON_CPU
+    }
+}
 
 /// A collection of all rendering instructions, that will be executed by the GPU, for a
 /// single render phase for a single view.
@@ -789,6 +809,32 @@ where
     /// Returns the number of bins (i.e. draws) in this batch set.
     pub(crate) fn bin_count(&self) -> usize {
         self.bin_key_to_bin_index.len()
+    }
+
+    /// Returns the [`PreprocessWorkItem`]s that the `unpack_bins` shader would
+    /// write for this batch set, in the same order.
+    pub(crate) fn preprocess_work_items(
+        &self,
+        base_indirect_parameters_index: u32,
+    ) -> impl Iterator<Item = PreprocessWorkItem> {
+        let bin_metadata = self.gpu_buffers.bin_metadata_buffer.values();
+        let bin_index_to_bin_metadata_index = self
+            .gpu_buffers
+            .bin_index_to_bin_metadata_index_buffer
+            .values();
+        self.gpu_buffers
+            .render_binned_mesh_instance_buffer
+            .values()
+            .iter()
+            .map(move |mesh_instance| {
+                let bin_metadata_index =
+                    bin_index_to_bin_metadata_index[mesh_instance.bin_index as usize];
+                PreprocessWorkItem {
+                    input_index: mesh_instance.input_uniform_index,
+                    output_or_indirect_parameters_index: base_indirect_parameters_index
+                        + bin_metadata[bin_metadata_index as usize].indirect_parameters_offset,
+                }
+            })
     }
 }
 
@@ -2655,6 +2701,8 @@ mod tests {
             verify_bin_metadata(batch_set);
 
             verify_instance_count(batch_set);
+
+            verify_preprocess_work_items(batch_set);
         }
 
         /// Verifies that every entity is present in the multidrawable batch
@@ -2854,6 +2902,33 @@ mod tests {
                 total_instance_count += bin.entity_to_binned_mesh_instance_index.len() as u32;
             }
             assert_eq!(batch_set.instance_count, total_instance_count);
+        }
+
+        /// Ensures that the work item of each mesh instance refers to the
+        /// indirect parameters of the bin that contains the instance.
+        fn verify_preprocess_work_items(
+            batch_set: &RenderMultidrawableBatchSet<MockBinnedPhaseItem>,
+        ) {
+            let base_indirect_parameters_index = 100;
+            let mesh_instances = batch_set
+                .gpu_buffers
+                .render_binned_mesh_instance_buffer
+                .values();
+            let work_items: Vec<_> = batch_set
+                .preprocess_work_items(base_indirect_parameters_index)
+                .collect();
+            assert_eq!(work_items.len(), batch_set.instance_count as usize);
+
+            for (work_item, mesh_instance) in work_items.iter().zip(mesh_instances) {
+                assert_eq!(work_item.input_index, mesh_instance.input_uniform_index);
+                let indirect_parameters_offset =
+                    work_item.output_or_indirect_parameters_index - base_indirect_parameters_index;
+                assert_eq!(
+                    batch_set.indirect_parameters_offset_to_bin_index
+                        [indirect_parameters_offset as usize],
+                    RenderBinIndex(mesh_instance.bin_index)
+                );
+            }
         }
     }
 }

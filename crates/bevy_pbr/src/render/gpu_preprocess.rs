@@ -598,8 +598,16 @@ pub fn allocate_uniforms(
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     uniform_allocation_bind_groups: Res<UniformAllocationBindGroups>,
+    scene_unpacking_buffers: Res<SceneUnpackingBuffers>,
     mut render_context: RenderContext,
 ) {
+    if scene_unpacking_buffers
+        .uniform_allocation_metadata
+        .is_empty()
+    {
+        return;
+    }
+
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
@@ -723,8 +731,13 @@ pub fn unpack_bins(
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     bin_unpacking_bind_groups: Res<BinUnpackingBindGroups>,
+    scene_unpacking_buffers: Res<SceneUnpackingBuffers>,
     mut render_context: RenderContext,
 ) {
+    if scene_unpacking_buffers.bin_unpacking_metadata.is_empty() {
+        return;
+    }
+
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 

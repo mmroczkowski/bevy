@@ -2097,6 +2097,8 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
 
     let phase_indirect_parameters_buffers = phase_indirect_parameters_buffers.into_inner();
 
+    let unpack_on_cpu = binned_render_phases.unpacks_bins_on_cpu();
+
     let UntypedPhaseBatchedInstanceBuffers {
         ref mut data_buffer,
         ref mut work_item_buffers,
@@ -2109,7 +2111,8 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
     //
     // 1. The `PreprocessWorkItem`s are stored in a `PartialBufferVec`.
     // 2. `PreprocessWorkItem`s corresponding to multidrawable mesh
-    // instances are built on GPU via the `unpack_bins` shader.
+    // instances are built on GPU via the `unpack_bins` shader, unless
+    // `unpack_on_cpu` is set.
     // 3. `PreprocessWorkItem`s corresponding to unbatchable and
     // batchable-but-not-multidrawable mesh instances are currently built on
     // the CPU.
@@ -2413,6 +2416,7 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
                     indexed_work_item_buffer,
                     &mut phase_indirect_parameters_buffers.buffers.indexed,
                     batch_sets,
+                    unpack_on_cpu,
                 );
             } else {
                 non_indexed_preparer.prepare_multidrawable_binned_batch_set(
@@ -2421,6 +2425,7 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
                     non_indexed_work_item_buffer,
                     &mut phase_indirect_parameters_buffers.buffers.non_indexed,
                     batch_sets,
+                    unpack_on_cpu,
                 );
             }
         }
@@ -2501,13 +2506,15 @@ where
         work_item_buffer: &mut PartialBufferVec<PreprocessWorkItem>,
         mesh_class_buffers: &mut MeshClassIndirectParametersBuffers<IP>,
         batch_sets: &mut Vec<BinnedRenderPhaseBatchSet<BPI::BinKey>>,
+        unpack_on_cpu: bool,
     ) where
         IP: Clone + ShaderSize + WriteInto,
     {
-        // Note that this function is O(1) and doesn't have any loops over the
-        // meshes or mesh instances in this batch set. This is very important
-        // for proper GPU-driven rendering, as we want to have no overhead on
-        // the CPU for meshes that didn't change from the last frame.
+        // Note that, unless `unpack_on_cpu` is set, this function is O(1) and
+        // doesn't have any loops over the meshes or mesh instances in this
+        // batch set. This is very important for proper GPU-driven rendering of
+        // large scenes, as we want to have no overhead on the CPU for meshes
+        // that didn't change from the last frame.
 
         let current_indexed_batch_set_index = self.batch_set_index;
         let current_output_index = data_buffer.len() as u32;
@@ -2530,17 +2537,38 @@ where
             .unwrap_or(MainEntity::from(Entity::PLACEHOLDER));
 
         // Calculate where the indirect parameters metadata should go for this
-        // batch set. The uniform allocation shader will create the actual
-        // metadata.
+        // batch set. Unless `unpack_on_cpu` is set, the uniform allocation
+        // shader will create the actual metadata.
         let bin_count = batch_set.bin_count();
-        let first_metadata_index =
-            mesh_class_buffers.metadata.push_multiple_uninit(bin_count) as u32;
+        let first_metadata_index = if unpack_on_cpu {
+            mesh_class_buffers.metadata.push_multiple_init(bin_count) as u32
+        } else {
+            mesh_class_buffers.metadata.push_multiple_uninit(bin_count) as u32
+        };
 
         // Next, reserve space for the mesh uniforms and work items that this
         // batch set will need.
         let first_output_mesh_uniform_index =
             data_buffer.add_multiple(batch_set.instance_count as usize) as u32;
-        work_item_buffer.push_multiple_uninit(batch_set.instance_count as usize);
+        if unpack_on_cpu {
+            // Write what the `allocate_uniforms` and `unpack_bins` shaders
+            // would.
+            let mut base_output_index = first_output_mesh_uniform_index;
+            for bin in batch_set.gpu_buffers.bin_metadata_buffer.values() {
+                mesh_class_buffers.metadata.set(
+                    (first_metadata_index + bin.indirect_parameters_offset) as usize,
+                    IndirectParametersMetadata {
+                        base_output_index,
+                        batch_set_index: current_indexed_batch_set_index,
+                        ..default()
+                    },
+                );
+                base_output_index += bin.instance_count;
+            }
+            work_item_buffer.extend_init(batch_set.preprocess_work_items(indirect_parameters_base));
+        } else {
+            work_item_buffer.push_multiple_uninit(batch_set.instance_count as usize);
+        }
         self.work_item_count += batch_set.instance_count as usize;
 
         // Reserve space for the bins in this batch set in the GPU buffers.
@@ -2855,6 +2883,8 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
     // delete buffers corresponding to views that went away.
     let mut all_seen_view_entities = HashSet::new();
 
+    let unpacked_on_cpu = view_binned_render_phases.unpacks_bins_on_cpu();
+
     for extracted_view in &mut views {
         all_seen_view_entities.insert(extracted_view.retained_view_entity);
 
@@ -2889,6 +2919,10 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
         view_phase_bin_unpacking_buffers
             .non_indexed_unpacking_jobs
             .clear();
+
+        if unpacked_on_cpu {
+            continue;
+        }
 
         // Our goal is to extract the output work item location and indirect
         // parameters info from the flat `batch_sets` list and to use it to
