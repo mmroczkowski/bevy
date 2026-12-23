@@ -50,6 +50,7 @@ fn fetch_point_shadow(
     // If soft shadows are enabled, use the PCSS path. Cubemaps assume a
     // left-handed coordinate space, so we have to flip the z-axis when
     // sampling.
+    @if(PCSS_SAMPLERS_AVAILABLE)
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_cubemap_pcss(
             frag_ls * flip_z,
@@ -111,6 +112,7 @@ fn fetch_spot_shadow(
 
     // If soft shadows are enabled, use the PCSS path.
     let array_index = i32(light_id) + view_bindings::lights.spot_light_shadowmap_offset;
+    @if(PCSS_SAMPLERS_AVAILABLE)
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_map_pcss(
             shadow_uv,
@@ -199,6 +201,7 @@ fn sample_directional_cascade(
     let texel_size = (*cascade).texel_size;
 
     // If soft shadows are enabled, use the PCSS path.
+    @if(PCSS_SAMPLERS_AVAILABLE)
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_map_pcss(
             light_local.xy,
