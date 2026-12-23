@@ -286,7 +286,7 @@ pub fn prepare_windows(
             matches!(
                 &c.target,
                 Some(bevy_camera::NormalizedRenderTarget::Window(w)) if w.entity() == main_entity
-            ) && matches!(c.output_mode, bevy_camera::CameraOutputMode::Write { .. })
+            ) && !matches!(c.output_mode, bevy_camera::CameraOutputMode::Skip)
         });
         if !is_camera_target && !window.needs_initial_present {
             continue;

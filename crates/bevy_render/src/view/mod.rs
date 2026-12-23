@@ -1447,6 +1447,29 @@ pub fn prepare_view_targets(
                 Some(CompositingSpace::Linear) | None => LinearRgba::from(color).into(),
             });
 
+        if matches!(camera.output_mode, bevy_camera::CameraOutputMode::Direct) {
+            // A window's format is unknown until its first texture is acquired.
+            let Some(out_attachment) =
+                out_attachment.filter(|out| out.view_format == main_texture_format)
+            else {
+                commands.entity(entity).try_remove::<ViewTarget>();
+                continue;
+            };
+            let drawn_straight = out_attachment.as_main_texture(converted_clear_color);
+            let main_texture = Arc::new(AtomicUsize::new(0));
+            commands.entity(entity).insert(ViewTarget {
+                main_texture: main_texture.clone(),
+                main_textures: MainTargetTextures {
+                    a: drawn_straight.clone(),
+                    b: drawn_straight,
+                    main_texture,
+                },
+                main_texture_format,
+                out_texture: Some(out_attachment.clone()),
+            });
+            continue;
+        }
+
         let key = main_texture_key(camera, view, texture_usage, *msaa);
         let (a, b, sampled, main_texture) = textures.entry(key.clone()).or_insert_with(|| {
             let descriptor = TextureDescriptor {

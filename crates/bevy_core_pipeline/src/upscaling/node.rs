@@ -31,7 +31,7 @@ pub fn upscaling(
     let clear_color = if let Some(camera) = camera {
         match camera.output_mode {
             CameraOutputMode::Write { clear_color, .. } => clear_color,
-            CameraOutputMode::Skip => return,
+            CameraOutputMode::Skip | CameraOutputMode::Direct => return,
         }
     } else {
         ClearColorConfig::Default

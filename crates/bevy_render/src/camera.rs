@@ -483,6 +483,7 @@ pub fn extract_cameras(
             &GlobalTransform,
             &VisibleEntities,
             &Frustum,
+            &Msaa,
             (
                 Has<Hdr>,
                 Option<&CompositingSpace>,
@@ -530,6 +531,7 @@ pub fn extract_cameras(
         transform,
         visible_entities,
         frustum,
+        msaa,
         (
             hdr,
             compositing_space,
@@ -604,18 +606,22 @@ pub fn extract_cameras(
             // removed from it.
 
             let target = render_target.normalize(primary_window);
-            let output_texture_format = target
-                .as_ref()
-                .and_then(|target| {
-                    target
-                        .get_texture_view_format(
-                            &extracted_swap_chains,
-                            &images,
-                            &manual_texture_views,
-                        )
-                        .map(|format| normalize_bgra8(target, format))
-                })
-                .unwrap_or(TextureFormat::Rgba8UnormSrgb);
+            let view_format = target.as_ref().and_then(|target| {
+                target.get_texture_view_format(
+                    &extracted_swap_chains,
+                    &images,
+                    &manual_texture_views,
+                )
+            });
+            let output_texture_format = match (&target, view_format) {
+                (Some(target), Some(format)) => normalize_bgra8(target, format),
+                _ => TextureFormat::Rgba8UnormSrgb,
+            };
+            let output_mode = output_mode_for_target(
+                camera.output_mode,
+                *msaa,
+                view_format.is_none_or(|format| format == output_texture_format),
+            );
             let target_format = if hdr {
                 TextureFormat::Rgba16Float
             } else if compositing_space.is_some_and(|s| *s == CompositingSpace::Srgb) {
@@ -634,7 +640,7 @@ pub fn extract_cameras(
                     physical_target_size: Some(target_size),
                     schedule: camera_render_graph.0,
                     order: camera.order,
-                    output_mode: camera.output_mode,
+                    output_mode,
                     msaa_writeback: camera.msaa_writeback,
                     clear_color: camera.clear_color,
                     // this will be set in sort_cameras
@@ -699,6 +705,22 @@ pub fn extract_cameras(
                 commands.remove::<NoIndirectDrawing>();
             }
         };
+    }
+}
+
+/// A camera draws straight into its target only while it draws single samples in the target's own
+/// format. Pipelines are compiled for the format its main texture would have, and samples resolved
+/// into the target would replace what an earlier camera drew there.
+fn output_mode_for_target(
+    output_mode: CameraOutputMode,
+    msaa: Msaa,
+    draws_in_target_format: bool,
+) -> CameraOutputMode {
+    match output_mode {
+        CameraOutputMode::Direct if msaa.samples() > 1 || !draws_in_target_format => {
+            CameraOutputMode::default()
+        }
+        output_mode => output_mode,
     }
 }
 
@@ -1222,5 +1244,18 @@ mod tests {
         assert_eq!(index(lower), 0);
         assert_eq!(index(upper), 1);
         assert_eq!(index(solo), 0);
+    }
+
+    #[test]
+    fn a_camera_draws_straight_only_single_samples_in_the_target_format() {
+        let direct = |msaa, draws_in_target_format| {
+            matches!(
+                output_mode_for_target(CameraOutputMode::Direct, msaa, draws_in_target_format),
+                CameraOutputMode::Direct
+            )
+        };
+        assert!(direct(Msaa::Off, true));
+        assert!(!direct(Msaa::Sample4, true));
+        assert!(!direct(Msaa::Off, false));
     }
 }

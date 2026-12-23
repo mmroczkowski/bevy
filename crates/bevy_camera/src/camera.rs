@@ -875,6 +875,13 @@ pub enum CameraOutputMode {
     /// In camera setups with multiple active cameras rendering to the same [`RenderTarget`], the Skip mode can be used to remove
     /// unnecessary / redundant writes to the final output texture, removing unnecessary render passes.
     Skip,
+    /// Draws straight into the configured render target, which serves as the camera's main texture, so no pass
+    /// copies the output there afterwards. This suits a camera drawing UI or plain 2d content at the target's own
+    /// size: passes that read the main texture, such as post-processing, can't run, and the camera can't be HDR.
+    ///
+    /// A camera with multisampling, or on a window that only offers BGRA, outputs as [`CameraOutputMode::Write`]
+    /// instead.
+    Direct,
 }
 
 impl Default for CameraOutputMode {

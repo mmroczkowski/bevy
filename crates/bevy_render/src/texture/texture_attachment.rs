@@ -1,5 +1,5 @@
 use super::CachedTexture;
-use crate::render_resource::{TextureFormat, TextureView};
+use crate::render_resource::{Texture, TextureFormat, TextureView};
 use alloc::sync::Arc;
 use bevy_color::LinearRgba;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -434,6 +434,21 @@ impl OutputColorAttachment {
                 },
                 store: StoreOp::Store,
             },
+        }
+    }
+
+    /// This attachment as the main texture of a camera drawing straight into it. The first pass
+    /// writing to either counts as the first for both.
+    pub(crate) fn as_main_texture(&self, clear_color: Option<WgpuColor>) -> ColorAttachment {
+        ColorAttachment {
+            texture: CachedTexture {
+                texture: Texture::from(self.view.texture().clone()),
+                default_view: self.view.clone(),
+            },
+            resolve_target: None,
+            previous_frame_texture: None,
+            clear_color,
+            is_first_call: self.is_first_call.clone(),
         }
     }
 
