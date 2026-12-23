@@ -3828,6 +3828,66 @@ pub struct MeshPhaseBindGroups {
     /// Bind groups for meshes with morph targets.
     morph_targets: MeshMorphTargetBindGroups,
     lightmaps: HashMap<(MeshSlabId, LightmapSlabIndex), BindGroup>,
+    /// What the bind groups were made from, if known.
+    inputs: Option<MeshBindGroupInputs>,
+}
+
+/// The buffers all bind groups of a phase are made from.
+///
+/// Buffer ids are never handed out twice, so equal inputs name the same buffers.
+#[derive(Clone, PartialEq, Eq)]
+struct MeshBindGroupInputs {
+    instances: Option<BufferId>,
+    skins: [BufferId; 2],
+    morph_weights: [Option<BufferId>; 3],
+    mesh_slabs: Vec<(MeshSlabId, BufferId)>,
+}
+
+impl MeshBindGroupInputs {
+    /// The inputs all phases share, or `None` if some bind groups are made from textures too.
+    fn shared_by_phases(
+        skins_uniform: &SkinUniforms,
+        weights_uniform: &MorphUniforms,
+        mesh_allocator: &MeshAllocator,
+        render_morph_target_allocator: &RenderMorphTargetAllocator,
+        render_lightmaps: &RenderLightmaps,
+        metadata_fallback_buffer: &MeshMetadataFallbackBuffer,
+    ) -> Option<Self> {
+        let binds_textures = !render_lightmaps.slabs.is_empty()
+            || matches!(
+                render_morph_target_allocator,
+                RenderMorphTargetAllocator::Image { .. }
+            );
+        if binds_textures {
+            return None;
+        }
+        let morph_descriptors = weights_uniform
+            .descriptors_buffer
+            .as_ref()
+            .and_then(|descriptors_buffer| descriptors_buffer.buffer());
+        Some(Self {
+            instances: None,
+            skins: [
+                skins_uniform.current_buffer.id(),
+                skins_uniform.prev_buffer.id(),
+            ],
+            morph_weights: [
+                weights_uniform.current_buffer.buffer().map(Buffer::id),
+                weights_uniform.prev_buffer.buffer().map(Buffer::id),
+                morph_descriptors.map(Buffer::id),
+            ],
+            mesh_slabs: mesh_allocator
+                .metadata_slabs()
+                .chain(mesh_allocator.morph_target_slabs())
+                .map(|slab_id| {
+                    let buffer = mesh_allocator
+                        .buffer_for_slab(slab_id)
+                        .unwrap_or(&metadata_fallback_buffer.buffer);
+                    (slab_id, buffer.id())
+                })
+                .collect(),
+        })
+    }
 }
 
 /// Stores bind groups for each mesh with morph targets.
@@ -3905,6 +3965,7 @@ impl MeshPhaseBindGroups {
                 MeshMorphTargetBindGroups::Storage(HashMap::default())
             },
             lightmaps: HashMap::default(),
+            inputs: None,
         }
     }
 
@@ -3913,6 +3974,7 @@ impl MeshPhaseBindGroups {
         self.skinned.clear();
         self.morph_targets.clear();
         self.lightmaps.clear();
+        self.inputs = None;
     }
 
     /// Get the appropriate `BindGroup` for `RenderMesh` with the given keys.
@@ -4025,6 +4087,7 @@ pub fn prepare_mesh_bind_groups(
     render_lightmaps: Res<RenderLightmaps>,
     metadata_fallback_buffer: Res<MeshMetadataFallbackBuffer>,
     mut mesh_bind_groups: Option<ResMut<MeshBindGroups>>,
+    mut bind_groups_of_frame_before: Local<TypeIdHashMap<MeshPhaseBindGroups>>,
 ) {
     // CPU mesh preprocessing path.
     if let Some(cpu_batched_instance_buffer) = cpu_batched_instance_buffer
@@ -4078,6 +4141,21 @@ pub fn prepare_mesh_bind_groups(
             }
         };
 
+        // Instance, skin and morph buffers are filled in turns of two frames, so the bind groups
+        // to use again are those of the frame before the last.
+        core::mem::swap(
+            &mut gpu_preprocessing_mesh_bind_groups,
+            &mut *bind_groups_of_frame_before,
+        );
+        let mut inputs = MeshBindGroupInputs::shared_by_phases(
+            &skins_uniform,
+            &weights_uniform,
+            &mesh_allocator,
+            &render_morph_target_allocator,
+            &render_lightmaps,
+            &metadata_fallback_buffer,
+        );
+
         // Loop over each phase.
         for (phase_type_id, batched_phase_instance_buffers) in
             &gpu_batched_instance_buffers.phase_instance_buffers
@@ -4087,6 +4165,18 @@ pub fn prepare_mesh_bind_groups(
             else {
                 continue;
             };
+            if let Some(inputs) = &mut inputs {
+                inputs.instances = batched_phase_instance_buffers
+                    .data_buffer
+                    .buffer()
+                    .map(Buffer::id);
+                if gpu_preprocessing_mesh_bind_groups
+                    .get(phase_type_id)
+                    .is_some_and(|groups| groups.inputs.as_ref() == Some(&*inputs))
+                {
+                    continue;
+                }
+            }
             let groups = gpu_preprocessing_mesh_bind_groups
                 .entry(*phase_type_id)
                 .or_insert(MeshPhaseBindGroups::new(&render_device));
@@ -4106,6 +4196,7 @@ pub fn prepare_mesh_bind_groups(
                 &render_lightmaps,
                 &metadata_fallback_buffer,
             );
+            groups.inputs = inputs.clone();
         }
 
         commands.insert_resource(MeshBindGroups::GpuPreprocessing(
