@@ -703,15 +703,35 @@ impl<'w> UnsafeWorldCell<'w> {
         self,
         component_id: ComponentId,
     ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
+        let storage_type = self.components().get_info(component_id)?.storage_type();
+        // SAFETY:
+        // - caller ensures that we have permission to access this resource without mutable borrows
+        // - storage_type is the one `component_id` was registered with
+        unsafe { self.get_resource_with_ticks_stored_in(component_id, storage_type) }
+    }
+
+    /// Same as [`get_resource_with_ticks`](Self::get_resource_with_ticks), but spares looking up
+    /// where the resource is stored.
+    ///
+    /// # Safety
+    /// It is the caller's responsibility to ensure that
+    /// - the [`UnsafeWorldCell`] has permission to access the resource mutably
+    /// - no mutable references to the resource exist at the same time
+    /// - `storage_type` is the one `component_id` was registered with
+    #[inline]
+    pub(crate) unsafe fn get_resource_with_ticks_stored_in(
+        self,
+        component_id: ComponentId,
+        storage_type: StorageType,
+    ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
         // SAFETY: We have permission to access the resource of `component_id`.
         let entity = unsafe { self.resource_entities() }.get(component_id)?;
-        let storage_type = self.components().get_info(component_id)?.storage_type();
         let location = self.get_entity(entity).ok()?.location();
         // SAFETY:
         // - caller ensures there is no `&mut World`
         // - caller ensures there are no mutable borrows of this resource
         // - caller ensures that we have permission to access this resource
-        // - storage_type and location are valid
+        // - caller ensures that storage_type is valid, and location was just looked up
         unsafe { get_component_and_ticks(self, component_id, storage_type, entity, location) }
     }
 
