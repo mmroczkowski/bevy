@@ -336,6 +336,21 @@ unsafe impl<A: AsAssetId> WorldQuery for AssetChanged<A> {
 unsafe impl<A: AsAssetId> QueryFilter for AssetChanged<A> {
     const IS_ARCHETYPAL: bool = false;
 
+    /// Without `inner`, no asset of this type changed.
+    #[inline]
+    fn may_match_world(_state: &Self::State, fetch: &Self::Fetch<'_>) -> bool {
+        fetch.inner.is_some()
+    }
+
+    #[inline]
+    fn may_match_table(
+        _state: &Self::State,
+        fetch: &Self::Fetch<'_>,
+        _table: &Table,
+    ) -> bool {
+        fetch.inner.is_some()
+    }
+
     #[inline]
     unsafe fn filter_fetch(
         state: &Self::State,
