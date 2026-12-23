@@ -1,3 +1,5 @@
+#[cfg(feature = "ghost_nodes")]
+use crate::experimental::GhostNode;
 use crate::{
     experimental::{UiChildren, UiRootNodes},
     ui_transform::UiGlobalTransform,
@@ -7,9 +9,25 @@ use bevy_ecs::{
     entity::Entity,
     hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponents,
-    query::{Changed, Has, Or},
+    query::{Changed, Has, Or, With},
     system::{Commands, Query},
 };
+
+type ClippingInputChanged = Or<(
+    Changed<Node>,
+    Changed<ComputedNode>,
+    Changed<UiGlobalTransform>,
+    Changed<OverrideClip>,
+    Changed<FixedNode>,
+    Changed<Children>,
+    Changed<ChildOf>,
+)>;
+
+/// The entities clipping walks through. `Children` and `ChildOf` sit on every other hierarchy too.
+#[cfg(not(feature = "ghost_nodes"))]
+type InUiHierarchy = With<Node>;
+#[cfg(feature = "ghost_nodes")]
+type InUiHierarchy = Or<(With<Node>, With<GhostNode>)>;
 
 /// Updates clipping for all nodes
 #[expect(
@@ -19,18 +37,8 @@ use bevy_ecs::{
 pub fn update_clipping_system(
     mut commands: Commands,
     root_nodes: UiRootNodes,
-    changed_inputs: Query<
-        (),
-        Or<(
-            Changed<Node>,
-            Changed<ComputedNode>,
-            Changed<UiGlobalTransform>,
-            Changed<OverrideClip>,
-            Changed<FixedNode>,
-            Changed<Children>,
-            Changed<ChildOf>,
-        )>,
-    >,
+    changed_inputs: Query<(), (InUiHierarchy, ClippingInputChanged)>,
+    ui_hierarchy: Query<(), InUiHierarchy>,
     mut removed_override: RemovedComponents<OverrideClip>,
     mut removed_fixed: RemovedComponents<FixedNode>,
     mut removed_children: RemovedComponents<Children>,
@@ -46,12 +54,16 @@ pub fn update_clipping_system(
     )>,
     ui_children: UiChildren,
 ) {
-    let any_removed = removed_override.read().next().is_some()
-        | removed_fixed.read().next().is_some()
-        | removed_children.read().next().is_some()
-        | removed_child_of.read().next().is_some()
-        | removed_clip.read().next().is_some();
-    if !any_removed && changed_inputs.is_empty() {
+    // Counted rather than searched, so that every reader is drained.
+    let removed_from_ui_hierarchy = removed_override
+        .read()
+        .chain(removed_fixed.read())
+        .chain(removed_children.read())
+        .chain(removed_child_of.read())
+        .chain(removed_clip.read())
+        .filter(|entity| ui_hierarchy.contains(*entity))
+        .count();
+    if removed_from_ui_hierarchy == 0 && changed_inputs.is_empty() {
         return;
     }
 

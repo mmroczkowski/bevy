@@ -18,7 +18,7 @@ use bevy_ecs::{
     hierarchy::ChildOf,
     lifecycle::HookContext,
     prelude::Entity,
-    query::{Changed, With, Without},
+    query::{Changed, Or, With, Without},
     reflect::ReflectComponent,
     schedule::{IntoScheduleConfigs, SystemSet},
     system::{Commands, Query},
@@ -58,7 +58,18 @@ fn sync_bounds_and_transforms(
         Option<&ChildOf>,
     )>,
     accessible_transform_query: Query<Ref<UiGlobalTransform>, With<AccessibilityNode>>,
+    moved_or_resized_query: Query<
+        (),
+        (
+            With<AccessibilityNode>,
+            Or<(Changed<ComputedNode>, Changed<UiGlobalTransform>)>,
+        ),
+    >,
 ) {
+    if moved_or_resized_query.is_empty() {
+        return;
+    }
+
     for (mut accessible, node, ui_transform, maybe_child_of) in &mut accessible_nodes_query {
         let maybe_parent_transform = maybe_child_of
             .and_then(|child_of| accessible_transform_query.get(child_of.parent()).ok());

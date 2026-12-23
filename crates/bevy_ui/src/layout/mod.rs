@@ -83,10 +83,21 @@ pub fn sync_font_size_to_em_size(
         (&mut EmSize, Ref<TextFont>, Ref<ComputedUiRenderTargetInfo>),
         With<Node>,
     >,
+    changed_inputs: Query<
+        (),
+        (
+            With<Node>,
+            Or<(Changed<TextFont>, Changed<ComputedUiRenderTargetInfo>)>,
+        ),
+    >,
     rem_size: Res<RemSize>,
 ) {
     // `Val::Rem` resolves from rem size so need to recalc when this changes
     let rem_size_changed = rem_size.is_changed();
+
+    if !rem_size_changed && changed_inputs.is_empty() {
+        return;
+    }
 
     for (mut em_size, text_font, computed_ui_render_target_info) in em_size_query.iter_mut() {
         if text_font.is_changed() || computed_ui_render_target_info.is_changed() || rem_size_changed
