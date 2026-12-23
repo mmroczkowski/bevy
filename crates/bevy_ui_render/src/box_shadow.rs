@@ -35,7 +35,8 @@ use bevy_utils::default;
 use bytemuck::{Pod, Zeroable};
 
 use crate::{
-    clipping::clip_polygon, BoxShadowSamples, RenderUiSystems, TransparentUi, UiCameraMap,
+    clipping::clip_polygon, BoxShadowSamples, RemovedUiNodeVisibilities, RenderUiSystems,
+    TransparentUi, UiCameraMap, UiDrawSystems,
 };
 
 use super::{stack_z_offsets, UiCameraView, QUAD_VERTEX_POSITIONS};
@@ -61,8 +62,12 @@ impl Plugin for BoxShadowPlugin {
                 .add_systems(
                     Render,
                     (
-                        queue_shadows.in_set(RenderSystems::Queue),
-                        prepare_shadows.in_set(RenderSystems::PrepareBindGroups),
+                        queue_shadows
+                            .in_set(RenderSystems::Queue)
+                            .in_set(UiDrawSystems::Queue),
+                        prepare_shadows
+                            .in_set(RenderSystems::PrepareBindGroups)
+                            .in_set(UiDrawSystems::Prepare),
                     ),
                 );
         }
@@ -262,7 +267,7 @@ pub fn extract_shadows(
         Extract<RemovedComponents<ComputedNode>>,
         Extract<RemovedComponents<ComputedStackIndex>>,
         Extract<RemovedComponents<UiGlobalTransform>>,
-        Extract<RemovedComponents<InheritedVisibility>>,
+        Extract<RemovedUiNodeVisibilities>,
         Extract<RemovedComponents<BoxShadow>>,
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<ComputedUiTargetCamera>>,

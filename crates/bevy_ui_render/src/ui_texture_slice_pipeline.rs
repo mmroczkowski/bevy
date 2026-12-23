@@ -50,13 +50,19 @@ impl Plugin for UiTextureSlicerPlugin {
                 .add_systems(RenderStartup, init_ui_texture_slice_pipeline)
                 .add_systems(
                     ExtractSchedule,
-                    extract_ui_texture_slices.in_set(RenderUiSystems::ExtractTextureSlice),
+                    extract_ui_texture_slices
+                        .in_set(RenderUiSystems::ExtractTextureSlice)
+                        .run_if(any_ui_node_changed),
                 )
                 .add_systems(
                     Render,
                     (
-                        queue_ui_slices.in_set(RenderSystems::Queue),
-                        prepare_ui_slices.in_set(RenderSystems::PrepareBindGroups),
+                        queue_ui_slices
+                            .in_set(RenderSystems::Queue)
+                            .in_set(UiDrawSystems::Queue),
+                        prepare_ui_slices
+                            .in_set(RenderSystems::PrepareBindGroups)
+                            .in_set(UiDrawSystems::Prepare),
                     ),
                 );
         }
@@ -273,7 +279,7 @@ pub fn extract_ui_texture_slices(
         Extract<RemovedComponents<ComputedNode>>,
         Extract<RemovedComponents<ComputedStackIndex>>,
         Extract<RemovedComponents<UiGlobalTransform>>,
-        Extract<RemovedComponents<InheritedVisibility>>,
+        Extract<RemovedUiNodeVisibilities>,
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<ComputedUiTargetCamera>>,
         Extract<RemovedComponents<ImageNode>>,

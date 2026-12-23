@@ -14,6 +14,7 @@ mod image;
 pub use image::ImageNodeAssetChangedSystems;
 mod pipeline;
 pub mod render_pass;
+mod retained_draws;
 mod text;
 pub mod ui_material;
 mod ui_material_pipeline;
@@ -50,7 +51,7 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bevy_ecs::system::SystemParam;
 use bevy_image::{prelude::*, TRANSPARENT_IMAGE_HANDLE};
-use bevy_math::{proj, Affine2, FloatOrd, Rect, UVec4, Vec2};
+use bevy_math::{proj, Affine2, FloatOrd, Rect, URect, UVec4, Vec2};
 use bevy_render::{
     render_asset::RenderAssets,
     render_phase::{
@@ -84,10 +85,14 @@ use std::mem;
 
 pub use pipeline::*;
 pub use render_pass::*;
+pub use retained_draws::{RetainedUiDraws, UiDrawSystems};
 pub use ui_material_pipeline::*;
 use ui_texture_slice_pipeline::UiTextureSlicerPlugin;
 
 use crate::clipping::clip_polygon;
+use crate::retained_draws::{
+    discard_stale_ui_draws, remember_prepared_ui_draws, ui_draws_are_stale, ui_draws_need_preparing,
+};
 use crate::shader_flags::INVERT;
 use crate::text::{calculate_text_scroll_clip, extract_preedit_underlines, extract_text_cursor};
 
@@ -236,6 +241,8 @@ impl Plugin for UiRenderPlugin {
             .init_gpu_resource::<SpecializedRenderPipelines<UiPipeline>>()
             .init_gpu_resource::<ImageNodeBindGroups>()
             .init_gpu_resource::<UiMeta>()
+            .init_gpu_resource::<RetainedUiDraws>()
+            .allow_ambiguous_resource::<RetainedUiDraws>()
             .init_resource::<ExtractedUiNodes>()
             .allow_ambiguous_resource::<ExtractedUiNodes>()
             .init_resource::<DrawFunctions<TransparentUi>>()
@@ -262,6 +269,15 @@ impl Plugin for UiRenderPlugin {
                 )
                     .chain_weak(),
             )
+            .configure_sets(
+                Render,
+                (
+                    UiDrawSystems::Check,
+                    UiDrawSystems::Queue.run_if(ui_draws_are_stale),
+                    UiDrawSystems::Prepare.run_if(ui_draws_need_preparing),
+                )
+                    .chain(),
+            )
             .add_systems(RenderStartup, init_ui_pipeline)
             .add_systems(
                 ExtractSchedule,
@@ -270,27 +286,39 @@ impl Plugin for UiRenderPlugin {
                     extract_ui_camera_view
                         .after(extract_cameras)
                         .in_set(RenderUiSystems::ExtractCameraViews),
-                    extract_uinode_background_colors.in_set(RenderUiSystems::ExtractBackgrounds),
-                    extract_uinode_images.in_set(RenderUiSystems::ExtractImages),
-                    extract_uinode_borders.in_set(RenderUiSystems::ExtractBorders),
-                    extract_viewport_nodes.in_set(RenderUiSystems::ExtractViewportNodes),
-                    extract_text_decorations.in_set(RenderUiSystems::ExtractTextBackgrounds),
-                    extract_text_shadows.in_set(RenderUiSystems::ExtractTextShadows),
-                    extract_text_sections.in_set(RenderUiSystems::ExtractText),
-                    extract_text_cursor.in_set(RenderUiSystems::ExtractCursor),
-                    extract_preedit_underlines.in_set(RenderUiSystems::ExtractCursor),
-                    extract_inline_images.in_set(RenderUiSystems::ExtractInlineImages),
-                    #[cfg(feature = "bevy_ui_debug")]
-                    debug_overlay::extract_debug_overlay.in_set(RenderUiSystems::ExtractDebug),
+                    (
+                        extract_uinode_background_colors
+                            .in_set(RenderUiSystems::ExtractBackgrounds),
+                        extract_uinode_images.in_set(RenderUiSystems::ExtractImages),
+                        extract_uinode_borders.in_set(RenderUiSystems::ExtractBorders),
+                        extract_viewport_nodes.in_set(RenderUiSystems::ExtractViewportNodes),
+                        extract_text_decorations.in_set(RenderUiSystems::ExtractTextBackgrounds),
+                        extract_text_shadows.in_set(RenderUiSystems::ExtractTextShadows),
+                        extract_text_sections.in_set(RenderUiSystems::ExtractText),
+                        extract_text_cursor.in_set(RenderUiSystems::ExtractCursor),
+                        extract_preedit_underlines.in_set(RenderUiSystems::ExtractCursor),
+                        extract_inline_images.in_set(RenderUiSystems::ExtractInlineImages),
+                        #[cfg(feature = "bevy_ui_debug")]
+                        debug_overlay::extract_debug_overlay.in_set(RenderUiSystems::ExtractDebug),
+                    )
+                        .run_if(any_ui_node_changed),
                 ),
             )
             .add_systems(
                 Render,
                 (
-                    queue_uinodes.in_set(RenderSystems::Queue),
-                    sort_phase_system::<TransparentUi>.in_set(RenderSystems::PhaseSort),
-                    prepare_uinodes.in_set(RenderSystems::PrepareBindGroups),
-                    clear_batches.in_set(RenderSystems::Cleanup),
+                    discard_stale_ui_draws
+                        .in_set(RenderSystems::Queue)
+                        .in_set(UiDrawSystems::Check),
+                    queue_uinodes
+                        .in_set(RenderSystems::Queue)
+                        .in_set(UiDrawSystems::Queue),
+                    sort_phase_system::<TransparentUi>
+                        .in_set(RenderSystems::PhaseSort)
+                        .in_set(UiDrawSystems::Queue),
+                    (prepare_uinodes, remember_prepared_ui_draws)
+                        .in_set(RenderSystems::PrepareBindGroups)
+                        .in_set(UiDrawSystems::Prepare),
                 ),
             )
             .add_systems(
@@ -355,6 +383,25 @@ impl<'w, 's> UiCameraMapper<'w, 's> {
     }
 }
 
+/// The UI nodes that lost their [`InheritedVisibility`].
+///
+/// Entities of other kinds are left out, as each of them loses it by despawning. A UI node that
+/// despawned is left out with them: its removed [`ComputedNode`] tells of it.
+#[derive(SystemParam)]
+pub struct RemovedUiNodeVisibilities<'w, 's> {
+    removed: RemovedComponents<'w, 's, InheritedVisibility>,
+    uinodes: Query<'w, 's, (), With<ComputedNode>>,
+}
+
+impl RemovedUiNodeVisibilities<'_, '_> {
+    pub fn read(&mut self) -> impl Iterator<Item = Entity> {
+        let uinodes = &self.uinodes;
+        self.removed
+            .read()
+            .filter(move |entity| uinodes.contains(*entity))
+    }
+}
+
 pub struct ExtractedUiNode {
     pub z_order: f32,
     pub image: AssetId<Image>,
@@ -414,6 +461,11 @@ pub struct ExtractedUiNodes {
     pub uinodes: MainEntityHashMap<(Entity, EntityIndexMap<ExtractedUiNode>)>,
     /// UI nodes that changed this frame.
     pub changed: MainEntityHashSet,
+}
+
+/// Lets the systems that only walk the changed UI nodes rest on a frame without any.
+pub(crate) fn any_ui_node_changed(extracted_uinodes: Res<ExtractedUiNodes>) -> bool {
+    !extracted_uinodes.changed.is_empty()
 }
 
 /// A query filter that matches all UI nodes.
@@ -516,7 +568,7 @@ pub fn extract_uinode_changes(
         Extract<RemovedComponents<ComputedNode>>,
         Extract<RemovedComponents<ComputedStackIndex>>,
         Extract<RemovedComponents<UiGlobalTransform>>,
-        Extract<RemovedComponents<InheritedVisibility>>,
+        Extract<RemovedUiNodeVisibilities>,
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<ComputedUiTargetCamera>>,
         Extract<RemovedComponents<BackgroundColor>>,
@@ -1241,6 +1293,17 @@ pub struct CachedUiViewData {
     extracted_view_entity: Entity,
     /// The unique, stable identifier for the view across frames.
     retained_view_entity: RetainedViewEntity,
+    source: UiViewSource,
+}
+
+/// Everything the render-world data of a UI view is made from.
+#[derive(PartialEq)]
+struct UiViewSource {
+    render_entity: Entity,
+    physical_viewport_rect: URect,
+    target_format: TextureFormat,
+    ui_anti_alias: Option<UiAntiAlias>,
+    shadow_samples: Option<BoxShadowSamples>,
 }
 
 /// Extracts all UI elements associated with a camera into the render world.
@@ -1264,7 +1327,13 @@ pub fn extract_ui_camera_view(
     mut cached_ui_view_data: Local<MainEntityHashMap<CachedUiViewData>>,
     mut removed_cameras_query: Extract<RemovedComponents<Camera>>,
     mut cameras_updated_this_frame: Local<MainEntityHashSet>,
+    extracted_uinodes: Res<ExtractedUiNodes>,
+    mut retained_draws: ResMut<RetainedUiDraws>,
 ) {
+    if !extracted_uinodes.changed.is_empty() {
+        retained_draws.mark_stale();
+    }
+
     cameras_updated_this_frame.clear();
     for (main_entity, render_entity, camera, ui_anti_alias, shadow_samples) in &query {
         let main_entity = MainEntity::from(main_entity);
@@ -1281,7 +1350,24 @@ pub fn extract_ui_camera_view(
             && camera.is_active
         {
             cameras_updated_this_frame.insert(main_entity);
-            transparent_render_phases.prepare_for_new_frame(retained_view_entity);
+
+            let source = UiViewSource {
+                render_entity,
+                physical_viewport_rect,
+                target_format,
+                ui_anti_alias: ui_anti_alias.copied(),
+                shadow_samples: shadow_samples.copied(),
+            };
+            if cached_ui_view_data
+                .get(&main_entity)
+                .is_some_and(|cached_ui_view_data| cached_ui_view_data.source == source)
+            {
+                continue;
+            }
+            retained_draws.mark_stale();
+            transparent_render_phases
+                .entry(retained_view_entity)
+                .or_default();
 
             // use a projection matrix with the origin in the top left instead of the bottom left that comes with OrthographicProjection
             let projection_matrix = proj::orthographic(
@@ -1340,6 +1426,7 @@ pub fn extract_ui_camera_view(
                 CachedUiViewData {
                     extracted_view_entity: ui_camera_view,
                     retained_view_entity,
+                    source,
                 },
             );
             continue;
@@ -2424,17 +2511,5 @@ pub fn prepare_uinodes(
         ui_meta.indices.write_buffer(&render_device, &render_queue);
         *previous_len = batches.len();
         commands.try_insert_batch(batches);
-    }
-}
-
-/// A render-world system that removes all [`UiBatch`] components.
-///
-/// They're currently rebuilt from scratch every frame, so we have to remove
-/// them.
-///
-/// This is run during the render cleanup phase.
-pub fn clear_batches(mut commands: Commands, batches_query: Query<Entity, With<UiBatch>>) {
-    for entity in &batches_query {
-        commands.entity(entity).remove::<UiBatch>();
     }
 }

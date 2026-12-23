@@ -63,8 +63,12 @@ impl Plugin for GradientPlugin {
                 .add_systems(
                     Render,
                     (
-                        queue_gradient.in_set(RenderSystems::Queue),
-                        prepare_gradient.in_set(RenderSystems::PrepareBindGroups),
+                        queue_gradient
+                            .in_set(RenderSystems::Queue)
+                            .in_set(UiDrawSystems::Queue),
+                        prepare_gradient
+                            .in_set(RenderSystems::PrepareBindGroups)
+                            .in_set(UiDrawSystems::Prepare),
                     ),
                 );
         }
@@ -398,7 +402,7 @@ pub fn extract_gradients(
         Extract<RemovedComponents<ComputedUiTargetCamera>>,
         Extract<RemovedComponents<ComputedUiRenderTargetInfo>>,
         Extract<RemovedComponents<UiGlobalTransform>>,
-        Extract<RemovedComponents<InheritedVisibility>>,
+        Extract<RemovedUiNodeVisibilities>,
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<BackgroundGradient>>,
         Extract<RemovedComponents<BorderGradient>>,

@@ -1,4 +1,5 @@
 use crate::clipping::clip_polygon;
+use crate::retained_draws::{discard_stale_ui_draws, mark_ui_draws_stale_with_materials};
 use crate::ui_material::{MaterialNode, UiMaterial, UiMaterialKey};
 use crate::*;
 use bevy_asset::*;
@@ -72,8 +73,16 @@ where
                 .add_systems(
                     Render,
                     (
-                        queue_ui_material_nodes::<M>.in_set(RenderSystems::Queue),
-                        prepare_uimaterial_nodes::<M>.in_set(RenderSystems::PrepareBindGroups),
+                        mark_ui_draws_stale_with_materials::<M>
+                            .in_set(RenderSystems::Queue)
+                            .in_set(UiDrawSystems::Check)
+                            .before(discard_stale_ui_draws),
+                        queue_ui_material_nodes::<M>
+                            .in_set(RenderSystems::Queue)
+                            .in_set(UiDrawSystems::Queue),
+                        prepare_uimaterial_nodes::<M>
+                            .in_set(RenderSystems::PrepareBindGroups)
+                            .in_set(UiDrawSystems::Prepare),
                     ),
                 );
         }
@@ -379,7 +388,7 @@ pub fn extract_ui_material_nodes<M: UiMaterial>(
         Extract<RemovedComponents<ComputedStackIndex>>,
         Extract<RemovedComponents<UiGlobalTransform>>,
         Extract<RemovedComponents<MaterialNode<M>>>,
-        Extract<RemovedComponents<InheritedVisibility>>,
+        Extract<RemovedUiNodeVisibilities>,
         Extract<RemovedComponents<CalculatedClip>>,
         Extract<RemovedComponents<ComputedUiTargetCamera>>,
     ),
