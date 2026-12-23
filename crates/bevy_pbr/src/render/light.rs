@@ -3167,18 +3167,15 @@ fn get_shadow_map_visible_entities<'w, 's: 'w>(
 /// uses.
 pub fn extract_shadow_lod_origin(
     global_transform_query: Extract<Query<&GlobalTransform>>,
-    mut camera_query: Extract<Query<(Entity, &RenderTarget), With<Camera>>>,
-    mut shadow_lod_origin_query: Extract<Query<Entity, With<ShadowLodOrigin>>>,
-    mut lights_query: Extract<Query<Entity, Or<(With<PointLight>, With<SpotLight>)>>>,
+    camera_query: Extract<Query<(Entity, &RenderTarget), With<Camera>>>,
+    shadow_lod_origin_query: Extract<Query<Entity, With<ShadowLodOrigin>>>,
+    lights_query: Extract<Query<Entity, Or<(With<PointLight>, With<SpotLight>)>>>,
     mut render_shadow_lod_origin: ResMut<RenderShadowLodOrigin>,
 ) {
-    match bevy_light::get_shadow_lod_origin(
-        camera_query.transmute_lens_filtered(),
-        shadow_lod_origin_query.transmute_lens_filtered(),
-        lights_query.transmute_lens_filtered(),
-    )
-    .and_then(|shadow_lod_origin_entity| global_transform_query.get(shadow_lod_origin_entity).ok())
-    {
+    match bevy_light::get_shadow_lod_origin(&camera_query, &shadow_lod_origin_query, &lights_query)
+        .and_then(|shadow_lod_origin_entity| {
+            global_transform_query.get(shadow_lod_origin_entity).ok()
+        }) {
         Some(global_transform) => {
             render_shadow_lod_origin.0 = global_transform.translation();
         }

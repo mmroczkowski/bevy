@@ -59,10 +59,10 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
     entity::Entity,
-    query::With,
+    query::{QueryState, With},
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, Local, Query, Res, ResMut},
     world::{FromWorld, World},
 };
 use bevy_light::{
@@ -1582,8 +1582,12 @@ pub fn extract_clusters_for_gpu_clustering(
     mut commands: Commands,
     mut main_world: ResMut<MainWorld>,
     render_view_clustering_index_list_sizes: Res<RenderViewClusteringReadbackData>,
+    mut views: Local<
+        Option<QueryState<(Entity, RenderEntity, &'static mut Clusters, &'static Camera)>>,
+    >,
 ) {
-    let mut views = main_world.query::<(Entity, RenderEntity, &mut Clusters, &Camera)>();
+    // Making the query matches it against every archetype of the main world.
+    let views = views.get_or_insert_with(|| main_world.query());
 
     for (main_view_entity, render_view_entity, mut clusters, camera) in
         views.iter_mut(&mut main_world)
