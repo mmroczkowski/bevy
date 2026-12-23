@@ -1,4 +1,5 @@
 use crate::renderer::{wgpu_wrapper, RenderDevice, RenderQueue};
+use alloc::sync::Arc;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     resource::Resource,
@@ -7,6 +8,7 @@ use bevy_ecs::{
 use bevy_image::ImageSamplerDescriptor;
 use bevy_utils::define_atomic_id;
 use core::ops::Deref;
+use std::sync::{Mutex, PoisonError};
 
 define_atomic_id!(TextureId);
 
@@ -32,6 +34,7 @@ wgpu_wrapper! {
 pub struct Texture {
     id: TextureId,
     value: WgpuTexture,
+    views: Arc<Mutex<Vec<(wgpu::TextureViewDescriptor<'static>, TextureView)>>>,
 }
 
 impl Texture {
@@ -41,9 +44,17 @@ impl Texture {
         self.id
     }
 
-    /// Creates a view of this texture.
+    /// Returns a view of this texture, the one made before from an equal descriptor if there is
+    /// one, so that bind groups naming it can be reused.
     pub fn create_view(&self, desc: &wgpu::TextureViewDescriptor) -> TextureView {
-        TextureView::from(self.value.create_view(desc))
+        let unlabelled: wgpu::TextureViewDescriptor<'static> = desc.map_label(|_| None);
+        let mut views = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, view)) = views.iter().find(|(made_from, _)| *made_from == unlabelled) {
+            return view.clone();
+        }
+        let view = TextureView::from(self.value.create_view(desc));
+        views.push((unlabelled, view.clone()));
+        view
     }
 }
 
@@ -52,6 +63,7 @@ impl From<wgpu::Texture> for Texture {
         Texture {
             id: TextureId::new(),
             value: WgpuTexture::new(value),
+            views: Arc::default(),
         }
     }
 }

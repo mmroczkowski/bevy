@@ -60,10 +60,10 @@ use bevy_render::{
         CompareFunction, DepthStencilState, DynamicUniformBuffer, FilterMode, FragmentState,
         LoadOp, Operations, PipelineCache, RenderPassColorAttachment,
         RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline,
-        RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType,
-        SpecializedRenderPipeline, SpecializedRenderPipelines, StencilFaceState, StencilOperation,
-        StencilState, StoreOp, TextureDescriptor, TextureDimension, TextureFormat,
-        TextureSampleType, TextureUsages, TextureView, VertexState,
+        RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
+        ShaderType, SpecializedRenderPipeline, SpecializedRenderPipelines, StencilFaceState,
+        StencilOperation, StencilState, StoreOp, TextureDescriptor, TextureDimension,
+        TextureFormat, TextureSampleType, TextureUsages, TextureView, VertexState,
     },
     renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
     texture::{CachedTexture, GpuImage, TextureCache},
@@ -140,6 +140,8 @@ pub struct SmaaPipelines {
     blending_weight_calculation: SmaaBlendingWeightCalculationPipeline,
     /// Pass 3: Neighborhood blending.
     neighborhood_blending: SmaaNeighborhoodBlendingPipeline,
+    /// The sampler of all passes.
+    sampler: Sampler,
 }
 
 /// The pipeline data for phase 1 of SMAA: edge detection.
@@ -385,7 +387,11 @@ impl Plugin for SmaaPlugin {
     }
 }
 
-pub fn init_smaa_pipelines(mut commands: Commands, asset_server: Res<AssetServer>) {
+pub fn init_smaa_pipelines(
+    mut commands: Commands,
+    render_device: Res<RenderDevice>,
+    asset_server: Res<AssetServer>,
+) {
     // Create the postprocess bind group layout (all passes, bind group 0).
     let postprocess_bind_group_layout = BindGroupLayoutDescriptor::new(
         "SMAA postprocess bind group layout",
@@ -451,6 +457,17 @@ pub fn init_smaa_pipelines(mut commands: Commands, asset_server: Res<AssetServer
             neighborhood_blending_bind_group_layout,
             shader,
         },
+        // We use the same sampler settings for all textures, so we can build
+        // only one and reuse it.
+        sampler: render_device.create_sampler(&SamplerDescriptor {
+            label: Some("SMAA sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            address_mode_w: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..default()
+        }),
     });
 }
 
@@ -767,18 +784,6 @@ fn prepare_smaa_bind_groups(
     };
 
     for (entity, smaa_textures) in &view_targets {
-        // We use the same sampler settings for all textures, so we can build
-        // only one and reuse it.
-        let sampler = render_device.create_sampler(&SamplerDescriptor {
-            label: Some("SMAA sampler"),
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            address_mode_w: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            ..default()
-        });
-
         commands.entity(entity).insert(SmaaBindGroups {
             edge_detection_bind_group: render_device.create_bind_group(
                 Some("SMAA edge detection bind group"),
@@ -787,7 +792,7 @@ fn prepare_smaa_bind_groups(
                         .edge_detection
                         .edge_detection_bind_group_layout,
                 ),
-                &BindGroupEntries::sequential((&sampler,)),
+                &BindGroupEntries::sequential((&smaa_pipelines.sampler,)),
             ),
             blending_weight_calculation_bind_group: render_device.create_bind_group(
                 Some("SMAA blending weight calculation bind group"),
@@ -798,7 +803,7 @@ fn prepare_smaa_bind_groups(
                 ),
                 &BindGroupEntries::sequential((
                     &smaa_textures.edge_detection_color_texture.default_view,
-                    &sampler,
+                    &smaa_pipelines.sampler,
                     &search_texture.texture_view,
                     &area_texture.texture_view,
                 )),
@@ -812,7 +817,7 @@ fn prepare_smaa_bind_groups(
                 ),
                 &BindGroupEntries::sequential((
                     &smaa_textures.blend_texture.default_view,
-                    &sampler,
+                    &smaa_pipelines.sampler,
                 )),
             ),
         });
