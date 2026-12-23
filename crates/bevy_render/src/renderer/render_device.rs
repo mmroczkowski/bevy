@@ -5,7 +5,7 @@ use crate::render_resource::{
     BindGroup, BindGroupLayout, Buffer, ComputePipeline, RawMeshPipelineDescriptor,
     RawRenderPipelineDescriptor, RenderPipeline, Sampler, Texture,
 };
-use crate::renderer::bind_group_reuse::{BindGroupKey, BindGroupsMadeLately};
+use crate::renderer::bind_group_reuse::BindGroupsMadeLately;
 use crate::renderer::wgpu_wrapper;
 use alloc::sync::Arc;
 use bevy_ecs::resource::Resource;
@@ -184,23 +184,14 @@ impl RenderDevice {
         layout: &'a BindGroupLayout,
         entries: &'a [BindGroupEntry<'a>],
     ) -> BindGroup {
-        let key = BindGroupKey::of(layout, entries);
-        if let Some(made) = key
-            .as_ref()
-            .and_then(|key| self.bind_groups_made_lately.take(key))
-        {
-            return made;
-        }
-        let label = label.into();
-        let bind_group = BindGroup::from(self.device.create_bind_group(&BindGroupDescriptor {
-            label,
-            layout,
-            entries,
-        }));
-        if let Some(key) = key {
-            self.bind_groups_made_lately.keep(key, &bind_group);
-        }
-        bind_group
+        self.bind_groups_made_lately
+            .get_or_make(layout, entries, || {
+                BindGroup::from(self.device.create_bind_group(&BindGroupDescriptor {
+                    label: label.into(),
+                    layout,
+                    entries,
+                }))
+            })
     }
 
     /// Ends a frame of [`Self::create_bind_group`]: a bind group no frame has asked for since the
