@@ -459,6 +459,11 @@ impl Plugin for RenderPlugin {
                 .get_schedule_mut(RenderStartup)
                 .unwrap()
                 .set_executor(bevy_ecs::schedule::SingleThreadedExecutor::new());
+            // Its two systems follow one another, and handing them to a compute thread would put
+            // the render thread to sleep twice a frame.
+            render_app.edit_schedule(RenderRecovery, |schedule| {
+                schedule.set_executor(bevy_ecs::schedule::SingleThreadedExecutor::new());
+            });
             render_app.update_schedule = Some(RenderRecovery.intern());
             render_app.add_systems(
                 RenderRecovery,
