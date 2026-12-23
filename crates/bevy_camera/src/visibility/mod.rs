@@ -643,7 +643,14 @@ fn update_posed_skinned_mesh_bounds(
     inverse_bindposes_assets: Res<Assets<SkinnedMeshInverseBindposes>>,
     mut inverse_bindposes_events: MessageReader<AssetEvent<SkinnedMeshInverseBindposes>>,
     mesh_assets: Res<Assets<Mesh>>,
-    skeletons: Query<(Ref<SkeletonPose>, Ref<GlobalTransform>)>,
+    skeletons: Query<(&SkeletonPose, &GlobalTransform)>,
+    moved_skeletons: Query<
+        Entity,
+        (
+            With<SkeletonPose>,
+            Or<(Changed<SkeletonPose>, Changed<GlobalTransform>)>,
+        ),
+    >,
     mut mesh_entities: Query<
         (
             Entity,
@@ -661,16 +668,14 @@ fn update_posed_skinned_mesh_bounds(
         .read()
         .any(|event| matches!(event, AssetEvent::Modified { .. }));
     awaiting_assets.retain(|entity| mesh_entities.contains(*entity));
+    // Looking up the skeleton of every part costs a few cache misses each, while most rest.
+    let moved_skeletons: EntityHashSet = moved_skeletons.iter().collect();
     for (entity, mut aabb, mesh, posed_skinned_mesh, world_from_entity, bounds_marker) in
         &mut mesh_entities
     {
-        let Ok((pose, world_from_skeleton)) = skeletons.get(posed_skinned_mesh.skeleton) else {
-            continue;
-        };
         let dirty = inverse_bindposes_modified
             || awaiting_assets.contains(&entity)
-            || pose.is_changed()
-            || world_from_skeleton.is_changed()
+            || moved_skeletons.contains(&posed_skinned_mesh.skeleton)
             || mesh.is_changed()
             || posed_skinned_mesh.is_changed()
             || bounds_marker.is_added()
@@ -681,6 +686,9 @@ fn update_posed_skinned_mesh_bounds(
         if !dirty {
             continue;
         }
+        let Ok((pose, world_from_skeleton)) = skeletons.get(posed_skinned_mesh.skeleton) else {
+            continue;
+        };
         let (Some(inverse_bindposes_asset), Some(mesh_asset)) = (
             inverse_bindposes_assets.get(&posed_skinned_mesh.inverse_bindposes),
             mesh_assets.get(&*mesh),
@@ -690,8 +698,8 @@ fn update_posed_skinned_mesh_bounds(
         };
         awaiting_assets.remove(&entity);
         if let Ok(skinned_aabb) = entity_aabb_from_posed_skinned_mesh_bounds(
-            &world_from_skeleton,
-            &pose,
+            world_from_skeleton,
+            pose,
             mesh_asset,
             &posed_skinned_mesh,
             inverse_bindposes_asset,
