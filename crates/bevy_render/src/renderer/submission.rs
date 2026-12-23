@@ -11,7 +11,7 @@ use bevy_tasks::{TaskPool, TaskPoolBuilder};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Condvar, Mutex,
+        mpsc, Condvar, Mutex, MutexGuard,
     },
     thread::{self, JoinHandle},
 };
@@ -197,8 +197,35 @@ impl SubmissionSync {
     }
 }
 
+/// A buffer write kept until the next commands are submitted. wgpu makes a write before the
+/// commands of whichever submission comes next, which may still be the previous frame's.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum BufferWrite {
+    Copied {
+        buffer: wgpu::Buffer,
+        offset: wgpu::BufferAddress,
+        data: Vec<u8>,
+    },
+    Staged(wgpu::QueueWriteBufferView),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BufferWrite {
+    fn make(self, raw_queue: &wgpu::Queue) {
+        match self {
+            Self::Copied {
+                buffer,
+                offset,
+                data,
+            } => raw_queue.write_buffer(&buffer, offset, &data),
+            Self::Staged(view) => drop(view),
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct SubmissionJob {
+    writes: Vec<BufferWrite>,
     commands: Vec<PendingCommandBuffer>,
     presents: Vec<SurfaceTexture>,
     handle: FrameSubmissionHandle,
@@ -243,6 +270,7 @@ impl Drop for ActiveJobPanicGuard<'_> {
 pub(crate) struct SubmissionCoordinator {
     sync: Arc<SubmissionSync>,
     worker: Mutex<Option<SubmissionWorker>>,
+    waiting_writes: Mutex<Vec<BufferWrite>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -251,6 +279,7 @@ impl Default for SubmissionCoordinator {
         Self {
             sync: Arc::new(SubmissionSync::default()),
             worker: Mutex::new(None),
+            waiting_writes: Mutex::new(Vec::new()),
         }
     }
 }
@@ -268,6 +297,32 @@ impl SubmissionCoordinator {
 
     pub(crate) fn last_submission(&self) -> Option<FrameSubmissionHandle> {
         self.sync.last_submission()
+    }
+
+    fn lock_waiting_writes(&self) -> MutexGuard<'_, Vec<BufferWrite>> {
+        self.waiting_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn write_with_next_commands(&self, write: BufferWrite) {
+        self.lock_waiting_writes().push(write);
+    }
+
+    fn take_waiting_writes(&self) -> Vec<BufferWrite> {
+        let mut waiting_writes = self.lock_waiting_writes();
+        let room_for_as_many = Vec::with_capacity(waiting_writes.len());
+        core::mem::replace(&mut *waiting_writes, room_for_as_many)
+    }
+
+    /// Locks the writes before it waits, or a submission begun in between could carry the writes
+    /// of the frame after its own.
+    pub(crate) fn wait_then_make_waiting_writes(&self, raw_queue: &wgpu::Queue) {
+        let mut waiting_writes = self.lock_waiting_writes();
+        self.sync.wait();
+        for write in waiting_writes.drain(..) {
+            write.make(raw_queue);
+        }
     }
 
     fn ensure_worker_sender(&self, raw_queue: &wgpu::Queue) -> mpsc::SyncSender<SubmissionJob> {
@@ -305,6 +360,7 @@ impl SubmissionCoordinator {
                     };
                     let submission_index = execute_submission(
                         &thread_queue,
+                        job.writes,
                         job.commands,
                         job.presents,
                         match finish_pool.as_ref() {
@@ -332,11 +388,17 @@ impl SubmissionCoordinator {
         presents: Vec<SurfaceTexture>,
         synchronous: bool,
     ) -> FrameSubmissionHandle {
+        let writes = self.take_waiting_writes();
         let nothing_to_finish_or_present = commands.is_empty() && presents.is_empty();
         if synchronous || nothing_to_finish_or_present {
             self.sync.wait();
-            let submission_index =
-                execute_submission(raw_queue, commands, presents, FinishMode::ComputePool);
+            let submission_index = execute_submission(
+                raw_queue,
+                writes,
+                commands,
+                presents,
+                FinishMode::ComputePool,
+            );
             let handle = FrameSubmissionHandle::resolved(Some(submission_index));
             self.sync.record_sync_submission(handle.clone());
             return handle;
@@ -347,6 +409,7 @@ impl SubmissionCoordinator {
         self.sync.begin_async_submission(handle.clone());
         if sender
             .send(SubmissionJob {
+                writes,
                 commands,
                 presents,
                 handle: handle.clone(),
@@ -370,18 +433,30 @@ enum FinishMode<'a> {
 
 fn execute_submission(
     raw_queue: &wgpu::Queue,
+    #[cfg(not(target_arch = "wasm32"))] writes: Vec<BufferWrite>,
     commands: Vec<PendingCommandBuffer>,
     presents: Vec<SurfaceTexture>,
     #[cfg(not(target_arch = "wasm32"))] finish_mode: FinishMode<'_>,
 ) -> wgpu::SubmissionIndex {
+    #[cfg(not(target_arch = "wasm32"))]
+    let make_writes = || {
+        for write in writes {
+            write.make(raw_queue);
+        }
+    };
     let buffers = if commands.is_empty() {
+        #[cfg(not(target_arch = "wasm32"))]
+        make_writes();
         Vec::new()
     } else {
         #[cfg(not(target_arch = "wasm32"))]
         let finished = match finish_mode {
-            FinishMode::Sequential => finish_commands_sequential(commands),
-            FinishMode::DedicatedPool(pool) => finish_commands(commands, Some(pool)),
-            FinishMode::ComputePool => finish_commands(commands, None),
+            FinishMode::Sequential => {
+                make_writes();
+                finish_commands_sequential(commands)
+            }
+            FinishMode::DedicatedPool(pool) => finish_commands(commands, Some(pool), make_writes),
+            FinishMode::ComputePool => finish_commands(commands, None, make_writes),
         };
         #[cfg(target_arch = "wasm32")]
         let finished = finish_commands(commands);
@@ -417,6 +492,9 @@ pub(crate) struct SubmissionCoordinator {
 impl SubmissionCoordinator {
     #[inline]
     pub(crate) fn wait(&self) {}
+
+    #[inline]
+    pub(crate) fn wait_then_make_waiting_writes(&self, _raw_queue: &wgpu::Queue) {}
 
     pub(crate) fn last_submission(&self) -> Option<FrameSubmissionHandle> {
         self.last_submission.borrow().clone()

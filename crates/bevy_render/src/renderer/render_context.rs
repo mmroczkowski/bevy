@@ -134,6 +134,7 @@ pub(crate) fn finish_commands_sequential(commands: Vec<PendingCommandBuffer>) ->
 pub(crate) fn finish_commands(
     commands: Vec<PendingCommandBuffer>,
     #[cfg(not(target_arch = "wasm32"))] task_pool: Option<&TaskPool>,
+    #[cfg(not(target_arch = "wasm32"))] meanwhile: impl FnOnce(),
 ) -> Vec<CommandBuffer> {
     #[cfg(feature = "trace")]
     let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
@@ -146,7 +147,7 @@ pub(crate) fn finish_commands(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let pool = task_pool.unwrap_or_else(|| ComputeTaskPool::get());
-        finish_parallel_on(commands.into_iter(), pool).collect()
+        finish_parallel_on(commands.into_iter(), pool, meanwhile).collect()
     }
 }
 
@@ -170,13 +171,14 @@ fn finish_sequential(
 fn finish_parallel(
     commands: impl Iterator<Item = PendingCommandBuffer>,
 ) -> impl Iterator<Item = CommandBuffer> {
-    finish_parallel_on(commands, ComputeTaskPool::get())
+    finish_parallel_on(commands, ComputeTaskPool::get(), || {})
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_parallel_on(
     commands: impl Iterator<Item = PendingCommandBuffer>,
     task_pool: &TaskPool,
+    meanwhile: impl FnOnce(),
 ) -> impl Iterator<Item = CommandBuffer> {
     let mut command_buffers = Vec::with_capacity(commands.size_hint().0);
     let mut finished_encoders = task_pool.scope(|scope| {
@@ -199,6 +201,7 @@ fn finish_parallel_on(
                 }
             }
         }
+        meanwhile();
     });
 
     command_buffers.append(&mut finished_encoders);

@@ -32,7 +32,7 @@ use bevy_window::RawHandleWrapperHolder;
 use render_context::PendingCommandBuffer;
 use submission::SubmissionCoordinator;
 #[cfg(not(target_arch = "wasm32"))]
-use submission::SubmissionSync;
+use submission::{BufferWrite, SubmissionSync};
 use wgpu::{
     Adapter, AdapterInfo, Backends, DeviceType, ForceShaderModelToken, Instance, Queue,
     RequestAdapterOptions, Trace,
@@ -205,13 +205,43 @@ impl RenderQueue {
     }
 
     pub fn into_inner(self) -> Queue {
-        self.wait_for_pending_submission();
+        self.submission.wait_then_make_waiting_writes(&self.queue);
         self.queue.into_inner()
     }
 
     #[inline]
     pub fn wait_for_pending_submission(&self) {
         self.submission.wait();
+    }
+
+    /// [`Queue::write_buffer`], made with the commands submitted next, so that it never waits
+    /// for the previous frame's submission.
+    pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.submission
+            .write_with_next_commands(BufferWrite::Copied {
+                buffer: buffer.clone(),
+                offset,
+                data: data.to_vec(),
+            });
+        #[cfg(target_arch = "wasm32")]
+        self.queue.write_buffer(buffer, offset, data);
+    }
+
+    /// [`Queue::write_buffer_with`], made with the commands submitted next, so that it never
+    /// waits for the previous frame's submission.
+    #[must_use]
+    pub fn write_buffer_with(
+        &self,
+        buffer: &wgpu::Buffer,
+        offset: wgpu::BufferAddress,
+        size: wgpu::BufferSize,
+    ) -> Option<BufferWriteView> {
+        Some(BufferWriteView {
+            view: Some(self.queue.write_buffer_with(buffer, offset, size)?),
+            #[cfg(not(target_arch = "wasm32"))]
+            submission: Arc::clone(&self.submission),
+        })
     }
 
     pub fn last_frame_submission(&self) -> Option<FrameSubmissionHandle> {
@@ -239,7 +269,7 @@ impl core::ops::Deref for RenderQueue {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        self.wait_for_pending_submission();
+        self.submission.wait_then_make_waiting_writes(&self.queue);
         &self.queue
     }
 }
@@ -247,8 +277,41 @@ impl core::ops::Deref for RenderQueue {
 impl core::ops::DerefMut for RenderQueue {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.wait_for_pending_submission();
+        self.submission.wait_then_make_waiting_writes(&self.queue);
         &mut self.queue
+    }
+}
+
+/// The staging memory of a [`RenderQueue::write_buffer_with`], written once this drops.
+pub struct BufferWriteView {
+    view: Option<wgpu::QueueWriteBufferView>,
+    #[cfg(not(target_arch = "wasm32"))]
+    submission: Arc<SubmissionCoordinator>,
+}
+
+impl core::ops::Deref for BufferWriteView {
+    type Target = wgpu::QueueWriteBufferView;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.view.as_ref().unwrap()
+    }
+}
+
+impl core::ops::DerefMut for BufferWriteView {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.view.as_mut().unwrap()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for BufferWriteView {
+    fn drop(&mut self) {
+        if let Some(view) = self.view.take() {
+            self.submission
+                .write_with_next_commands(BufferWrite::Staged(view));
+        }
     }
 }
 

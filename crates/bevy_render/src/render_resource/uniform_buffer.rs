@@ -2,7 +2,7 @@ use core::{marker::PhantomData, num::NonZero};
 
 use crate::{
     render_resource::{make_buffer_label, Buffer},
-    renderer::{RenderDevice, RenderQueue},
+    renderer::{BufferWriteView, RenderDevice, RenderQueue},
 };
 use encase::{
     internal::{AlignmentValue, BufferMut, WriteInto},
@@ -369,10 +369,8 @@ impl<T: ShaderType + WriteInto> DynamicUniformBufferWriter<T> {
     }
 }
 
-/// A wrapper to work around the orphan rule so that [`wgpu::QueueWriteBufferView`] can implement
-/// [`BufferMut`].
 struct QueueWriteBufferViewWrapper {
-    buffer_view: wgpu::QueueWriteBufferView,
+    buffer_view: BufferWriteView,
     // Must be kept separately and cannot be retrieved from buffer_view, as the read-only access will
     // invoke a panic.
     capacity: usize,
