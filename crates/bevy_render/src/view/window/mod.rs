@@ -418,16 +418,13 @@ pub fn create_surfaces(
             // For future HDR output support, we'll need to request a format that supports HDR,
             // but as of wgpu 0.15 that is not yet supported.
             // Prefer sRGB formats for surfaces, but fall back to first available format if no sRGB formats are available.
-            let mut format = *formats.first().expect("No supported formats for surface");
-            for available_format in formats {
-                // Rgba8UnormSrgb and Bgra8UnormSrgb and the only sRGB formats wgpu exposes that we can use for surfaces.
-                if available_format == TextureFormat::Rgba8UnormSrgb
-                    || available_format == TextureFormat::Bgra8UnormSrgb
-                {
-                    format = available_format;
-                    break;
-                }
-            }
+            // Rgba8UnormSrgb and Bgra8UnormSrgb are the only sRGB formats wgpu exposes that we can use for surfaces.
+            // The first is what cameras draw in, so one drawing straight into the window needs no pipelines of its own.
+            let format = [TextureFormat::Rgba8UnormSrgb, TextureFormat::Bgra8UnormSrgb]
+                .into_iter()
+                .find(|srgb_format| formats.contains(srgb_format))
+                .or_else(|| formats.first().copied())
+                .expect("No supported formats for surface");
 
             let texture_view_format = if !format.is_srgb() {
                 Some(format.add_srgb_suffix())
