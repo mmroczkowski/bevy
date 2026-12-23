@@ -1928,7 +1928,7 @@ pub fn extract_meshes_for_cpu_building(
 /// All the data that we need from a mesh in the main world.
 type GpuMeshExtractionQuery = (
     Entity,
-    Read<ViewVisibility>,
+    Ref<'static, ViewVisibility>,
     Read<GlobalTransform>,
     Option<Read<PreviousGlobalTransform>>,
     Option<Read<Lightmap>>,
@@ -2172,9 +2172,11 @@ fn extract_mesh_for_gpu_building(
     queue: &mut RenderMeshInstanceGpuQueue,
     any_gpu_culling: bool,
 ) {
-    // If the entity is invisible, remove it.
+    // If the entity is invisible, remove it, unless it was so before.
     if !view_visibility.get() {
-        queue.remove(entity.into(), any_gpu_culling);
+        if view_visibility.is_changed() {
+            queue.remove(entity.into(), any_gpu_culling);
+        }
         return;
     }
 
