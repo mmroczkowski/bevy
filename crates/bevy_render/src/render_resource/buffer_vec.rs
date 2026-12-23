@@ -39,6 +39,9 @@ use super::GpuArrayBufferable;
 /// * [`UniformBuffer`](crate::render_resource::UniformBuffer)
 pub struct RawBufferVec<T: NoUninit> {
     values: Vec<T>,
+    /// What [`Self::write_buffer_if_changed`] last wrote, if nothing else wrote to the GPU buffer
+    /// since.
+    written: Vec<T>,
     buffer: Option<Buffer>,
     capacity: usize,
     item_size: usize,
@@ -52,6 +55,7 @@ impl<T: NoUninit> RawBufferVec<T> {
     pub const fn new(buffer_usage: BufferUsages) -> Self {
         Self {
             values: Vec::new(),
+            written: Vec::new(),
             buffer: None,
             capacity: 0,
             item_size: size_of::<T>(),
@@ -164,6 +168,7 @@ impl<T: NoUninit> RawBufferVec<T> {
                 mapped_at_creation: false,
             }));
             self.changed = false;
+            self.written.clear();
         }
     }
 
@@ -177,11 +182,27 @@ impl<T: NoUninit> RawBufferVec<T> {
             return;
         }
         self.reserve(self.values.len(), device);
+        self.written.clear();
         if let Some(buffer) = &self.buffer {
             let range = 0..self.item_size * self.values.len();
             let bytes: &[u8] = must_cast_slice(&self.values);
             queue.write_buffer(buffer, 0, &bytes[range]);
         }
+    }
+
+    /// Like [`Self::write_buffer`], but does nothing if the GPU buffer still
+    /// holds the values.
+    ///
+    /// Only use this for buffers that the GPU doesn't write to, or whose
+    /// GPU-written parts are reset on the GPU before each use.
+    pub fn write_buffer_if_changed(&mut self, device: &RenderDevice, queue: &RenderQueue) {
+        let values: &[u8] = must_cast_slice(&self.values);
+        let written: &[u8] = must_cast_slice(&self.written);
+        if !self.changed && written.starts_with(values) {
+            return;
+        }
+        self.write_buffer(device, queue);
+        self.written.clone_from(&self.values);
     }
 
     /// Queues writing of data from system RAM to VRAM using the [`RenderDevice`]
@@ -205,6 +226,7 @@ impl<T: NoUninit> RawBufferVec<T> {
             return Err(WriteBufferRangeError::RangeBiggerThanBuffer);
         }
         if let Some(buffer) = &self.buffer {
+            self.written.clear();
             // Cast only the bytes we need to write
             let bytes: &[u8] = must_cast_slice(&self.values[range.start..range.end]);
             render_queue.write_buffer(buffer, (range.start * self.item_size) as u64, bytes);
@@ -828,6 +850,10 @@ where
 {
     /// The CPU-side values.
     values: Vec<T>,
+    /// The values that the GPU buffer is known to start with.
+    ///
+    /// Only [`Self::write_buffer_if_changed`] keeps track of them.
+    written: Vec<T>,
     /// The GPU buffer, if allocated.
     buffer: Option<Buffer>,
     /// The total number of elements that have been allocated in the GPU buffer.
@@ -855,6 +881,7 @@ where
     pub fn new(buffer_usages: BufferUsages, label: String) -> PartialBufferVec<T> {
         PartialBufferVec {
             values: vec![],
+            written: vec![],
             buffer: None,
             capacity: 0,
             uninit_element_count: 0,
@@ -892,6 +919,7 @@ where
             usage: self.buffer_usages,
             mapped_at_creation: false,
         }));
+        self.written.clear();
     }
 
     /// Writes the buffer to the GPU.
@@ -905,11 +933,39 @@ where
         }
 
         self.reserve(self.len(), render_device);
+        self.written.clear();
 
         let Some(ref buffer) = self.buffer else {
             return;
         };
         render_queue.write_buffer(buffer, 0, must_cast_slice(&self.values[..]));
+    }
+
+    /// Like [`Self::write_buffer`], but writes nothing if the GPU buffer still
+    /// starts with the CPU-initialized values.
+    ///
+    /// The GPU may only write to the uninitialized elements that follow them.
+    pub fn write_buffer_if_changed(
+        &mut self,
+        render_device: &RenderDevice,
+        render_queue: &RenderQueue,
+    ) {
+        if self.is_empty() {
+            return;
+        }
+
+        self.reserve(self.len(), render_device);
+
+        let values: &[u8] = must_cast_slice(&self.values);
+        let written: &[u8] = must_cast_slice(&self.written);
+        if written.starts_with(values) {
+            // The GPU overwrites what follows the values.
+            self.written.truncate(self.values.len());
+            return;
+        }
+
+        self.write_buffer(render_device, render_queue);
+        self.written.clone_from(&self.values);
     }
 
     /// Returns true if this buffer is empty: i.e. if [`Self::len`] would return

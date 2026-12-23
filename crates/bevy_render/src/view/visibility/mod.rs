@@ -412,6 +412,10 @@ fn collect_visible_cpu_culled_entities_for_subview(
             continue;
         };
 
+        if render_view_entities.entities == entities.entities_cpu_culling {
+            continue;
+        }
+
         // Make sure the entity list is sorted, as this is a requirement for
         // [`RenderVisibleEntitiesClass::update_from_cpu`].
         render_view_entities

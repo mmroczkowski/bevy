@@ -23,7 +23,6 @@ use bevy_encase_derive::ShaderType;
 use bevy_log::{error, info_once};
 use bevy_math::UVec4;
 use bevy_platform::collections::{hash_map::Entry, HashMap, HashSet};
-use bevy_tasks::ComputeTaskPool;
 use bevy_utils::{default, TypeIdHashMap};
 use bytemuck::{Pod, Zeroable};
 use encase::{internal::WriteInto, ShaderSize};
@@ -723,6 +722,33 @@ pub fn init_work_item_buffers(
 }
 
 impl PreprocessWorkItemBuffers {
+    /// Writes the work items that the CPU built to the GPU, unless it still
+    /// holds them, and reserves space for those that the GPU builds.
+    fn write_changes(&mut self, render_device: &RenderDevice, render_queue: &RenderQueue) {
+        match *self {
+            PreprocessWorkItemBuffers::Direct(ref mut buffer) => {
+                buffer.write_buffer_if_changed(render_device, render_queue);
+            }
+            PreprocessWorkItemBuffers::Indirect {
+                ref mut indexed,
+                ref mut non_indexed,
+                ref mut gpu_occlusion_culling,
+            } => {
+                indexed.write_buffer_if_changed(render_device, render_queue);
+                non_indexed.write_buffer_if_changed(render_device, render_queue);
+
+                if let Some(ref mut gpu_occlusion_culling) = *gpu_occlusion_culling {
+                    gpu_occlusion_culling
+                        .late_indexed
+                        .write_buffer(render_device);
+                    gpu_occlusion_culling
+                        .late_non_indexed
+                        .write_buffer(render_device);
+                }
+            }
+        }
+    }
+
     /// Adds a new work item to the appropriate buffer.
     ///
     /// `indexed` specifies whether the work item corresponds to an indexed
@@ -1539,6 +1565,18 @@ where
         self.metadata.clear();
         self.batch_sets.clear();
         self.view_to_indirect_parameters_batch_ranges.clear();
+    }
+
+    /// Writes the buffers to the GPU, but the batch sets only if they changed.
+    ///
+    /// All that the GPU changes in the batch sets are their counts, which the
+    /// `reset_indirect_batch_sets` shader zeroes before each use. By contrast,
+    /// nothing on the GPU resets the instance counts in the metadata.
+    fn write_changes(&mut self, render_device: &RenderDevice, render_queue: &RenderQueue) {
+        self.indirect_draw_parameters.write_buffer(render_device);
+        self.metadata.write_buffer(render_device, render_queue);
+        self.batch_sets
+            .write_buffer_if_changed(render_device, render_queue);
     }
 }
 
@@ -2769,86 +2807,36 @@ pub fn write_batched_instance_buffers<GFBD>(
     let render_device = &*render_device;
     let render_queue = &*render_queue;
 
-    let bin_unpacking_buffers = &mut *bin_unpacking_buffers;
+    // Writing these on the calling thread takes less time than waking the
+    // compute task pool for them.
+    current_input_buffer
+        .buffer
+        .write_buffers(render_device, render_queue);
+    previous_input_buffer.write_buffer(render_device, render_queue);
 
-    ComputeTaskPool::get().scope(|scope| {
-        scope.spawn(async {
-            #[cfg(feature = "trace")]
-            let _span = bevy_log::info_span!("write_current_input_buffers").entered();
-            current_input_buffer
-                .buffer
-                .write_buffers(render_device, render_queue);
-        });
-        scope.spawn(async {
-            #[cfg(feature = "trace")]
-            let _span = bevy_log::info_span!("write_previous_input_buffers").entered();
-            previous_input_buffer.write_buffer(render_device, render_queue);
-        });
+    for phase_instance_buffers in phase_instance_buffers.values_mut() {
+        let UntypedPhaseBatchedInstanceBuffers {
+            ref mut data_buffer,
+            ref mut work_item_buffers,
+            ref mut late_indexed_indirect_parameters_buffer,
+            ref mut late_non_indexed_indirect_parameters_buffer,
+        } = *phase_instance_buffers;
 
-        for phase_instance_buffers in phase_instance_buffers.values_mut() {
-            let UntypedPhaseBatchedInstanceBuffers {
-                ref mut data_buffer,
-                ref mut work_item_buffers,
-                ref mut late_indexed_indirect_parameters_buffer,
-                ref mut late_non_indexed_indirect_parameters_buffer,
-            } = *phase_instance_buffers;
+        data_buffer.write_buffer(render_device);
+        late_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
+        late_non_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
 
-            scope.spawn(async {
-                #[cfg(feature = "trace")]
-                let _span = bevy_log::info_span!("write_phase_instance_buffers").entered();
-                data_buffer.write_buffer(render_device);
-                late_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
-                late_non_indexed_indirect_parameters_buffer
-                    .write_buffer(render_device, render_queue);
-            });
-
-            for phase_work_item_buffers in work_item_buffers.values_mut() {
-                scope.spawn(async {
-                    #[cfg(feature = "trace")]
-                    let _span = bevy_log::info_span!("write_work_item_buffers").entered();
-                    match *phase_work_item_buffers {
-                        PreprocessWorkItemBuffers::Direct(ref mut buffer_vec) => {
-                            buffer_vec.write_buffer(render_device, render_queue);
-                        }
-                        PreprocessWorkItemBuffers::Indirect {
-                            ref mut indexed,
-                            ref mut non_indexed,
-                            ref mut gpu_occlusion_culling,
-                        } => {
-                            indexed.write_buffer(render_device, render_queue);
-                            non_indexed.write_buffer(render_device, render_queue);
-
-                            if let Some(GpuOcclusionCullingWorkItemBuffers {
-                                ref mut late_indexed,
-                                ref mut late_non_indexed,
-                                late_indirect_parameters_indexed_offset: _,
-                                late_indirect_parameters_non_indexed_offset: _,
-                            }) = *gpu_occlusion_culling
-                            {
-                                if !late_indexed.is_empty() {
-                                    late_indexed.write_buffer(render_device);
-                                }
-                                if !late_non_indexed.is_empty() {
-                                    late_non_indexed.write_buffer(render_device);
-                                }
-                            }
-                        }
-                    }
-                });
-            }
+        for phase_work_item_buffers in work_item_buffers.values_mut() {
+            phase_work_item_buffers.write_changes(render_device, render_queue);
         }
+    }
 
-        scope.spawn(async {
-            bin_unpacking_buffers
-                .bin_unpacking_metadata
-                .write_buffer(render_device, render_queue);
-        });
-        scope.spawn(async {
-            bin_unpacking_buffers
-                .uniform_allocation_metadata
-                .write_buffer(render_device, render_queue);
-        });
-    });
+    bin_unpacking_buffers
+        .bin_unpacking_metadata
+        .write_buffer_if_changed(render_device, render_queue);
+    bin_unpacking_buffers
+        .uniform_allocation_metadata
+        .write_buffer_if_changed(render_device, render_queue);
 
     // Create the resources necessary to perform sparse uploads of the current
     // input buffer if necessary.
@@ -3120,62 +3108,14 @@ pub fn write_indirect_parameters_buffers(
     render_queue: Res<RenderQueue>,
     mut indirect_parameters_buffers: ResMut<IndirectParametersBuffers>,
 ) {
-    let render_device = &*render_device;
-    let render_queue = &*render_queue;
-    ComputeTaskPool::get().scope(|scope| {
-        for phase_indirect_parameters_buffers in indirect_parameters_buffers.values_mut() {
-            scope.spawn(async {
-                #[cfg(feature = "trace")]
-                let _span = bevy_log::info_span!("indexed_data").entered();
-                phase_indirect_parameters_buffers
-                    .indexed
-                    .indirect_draw_parameters
-                    .write_buffer(render_device);
-            });
-            scope.spawn(async {
-                #[cfg(feature = "trace")]
-                let _span = bevy_log::info_span!("non_indexed_data").entered();
-                phase_indirect_parameters_buffers
-                    .non_indexed
-                    .indirect_draw_parameters
-                    .write_buffer(render_device);
-            });
-
-            scope.spawn(async {
-                #[cfg(feature = "trace")]
-                let _span = bevy_log::info_span!("indexed_cpu_metadata").entered();
-                phase_indirect_parameters_buffers
-                    .indexed
-                    .metadata
-                    .write_buffer(render_device, render_queue);
-            });
-            scope.spawn(async {
-                #[cfg(feature = "trace")]
-                let _span = bevy_log::info_span!("non_indexed_cpu_metadata").entered();
-                phase_indirect_parameters_buffers
-                    .non_indexed
-                    .metadata
-                    .write_buffer(render_device, render_queue);
-            });
-
-            scope.spawn(async {
-                #[cfg(feature = "trace")]
-                let _span = bevy_log::info_span!("indexed_batch_sets").entered();
-                phase_indirect_parameters_buffers
-                    .indexed
-                    .batch_sets
-                    .write_buffer(render_device, render_queue);
-            });
-            scope.spawn(async {
-                #[cfg(feature = "trace")]
-                let _span = bevy_log::info_span!("non_indexed_batch_sets").entered();
-                phase_indirect_parameters_buffers
-                    .non_indexed
-                    .batch_sets
-                    .write_buffer(render_device, render_queue);
-            });
-        }
-    });
+    for phase_indirect_parameters_buffers in indirect_parameters_buffers.values_mut() {
+        phase_indirect_parameters_buffers
+            .indexed
+            .write_changes(&render_device, &render_queue);
+        phase_indirect_parameters_buffers
+            .non_indexed
+            .write_changes(&render_device, &render_queue);
+    }
 }
 
 /// A render-world system that writes the dynamic uniform buffer containing all
@@ -3187,7 +3127,7 @@ pub fn write_indirect_parameters_build_jobs(
 ) {
     indirect_parameters_build_jobs
         .buffer
-        .write_buffer(&render_device, &render_queue);
+        .write_buffer_if_changed(&render_device, &render_queue);
 }
 
 #[cfg(test)]
