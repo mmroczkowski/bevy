@@ -298,6 +298,9 @@ pub struct ViewGpuClusteringBuffers {
     ///
     /// Since this buffer is small, [`StorageBuffer`] is fine to use.
     cluster_metadata_buffer: StorageBuffer<ClusterMetadata>,
+    /// Whether [`cluster_on_gpu`] has to zero the counts in [`ViewClusterBindings`], which hold
+    /// last frame's, rather than find them uploaded as zeros.
+    zeroes_counts_on_gpu: bool,
 }
 
 impl ViewGpuClusteringBuffers {
@@ -314,6 +317,7 @@ impl ViewGpuClusteringBuffers {
             scratchpad_offsets_and_counts_buffer: UninitBufferVec::new(
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
             ),
+            zeroes_counts_on_gpu: false,
         }
     }
 }
@@ -805,6 +809,7 @@ pub struct ViewGpuClusteringPipelineIds {
 fn cluster_on_gpu(
     view_query: ViewQuery<(
         &MainEntity,
+        Option<&ViewClusterBindings>,
         Option<&ViewGpuClusteringBuffers>,
         Option<&ViewGpuClusteringPipelineIds>,
         Option<&ViewClusteringDummyTexture>,
@@ -819,8 +824,25 @@ fn cluster_on_gpu(
     render_view_clustering_readback_data: Res<RenderViewClusteringReadbackData>,
     mut render_context: RenderContext,
 ) {
+    let view = view_query.into_inner();
+
+    // Shaders read the counts even if the passes that would fill them can't run yet.
+    if let (_, Some(view_cluster_bindings), Some(view_gpu_clustering_buffers), ..) = &view
+        && view_gpu_clustering_buffers.zeroes_counts_on_gpu
+        && let ViewClusterBuffers::Storage {
+            cluster_offsets_and_counts,
+            ..
+        } = &view_cluster_bindings.buffers
+        && let Some(counts_buffer) = cluster_offsets_and_counts.buffer()
+    {
+        render_context
+            .command_encoder()
+            .clear_buffer(counts_buffer, 0, None);
+    }
+
     let (
         view_main_entity,
+        _,
         Some(view_gpu_clustering_buffers),
         Some(view_gpu_clustering_pipeline_ids),
         Some(view_clustering_dummy_texture),
@@ -829,7 +851,7 @@ fn cluster_on_gpu(
         Some(view_lights_uniform_offset),
         Some(view_uniform_offset),
         Some(extracted_cluster_config),
-    ) = view_query.into_inner()
+    ) = view
     else {
         trace!("Failed to match view query; not clustering");
         return;
@@ -1649,11 +1671,9 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
                 BufferBindingType::Storage { read_only: false },
             )),
         };
-        view_clusters_bindings.clear();
         let cluster_count = extracted_cluster_config.dimensions.x as usize
             * extracted_cluster_config.dimensions.y as usize
             * extracted_cluster_config.dimensions.z as usize;
-        view_clusters_bindings.reserve_clusters(cluster_count);
 
         all_view_main_entities.insert(*view_main_entity);
 
@@ -1722,10 +1742,19 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             );
         }
 
-        // Make room for the appropriate number of indices.
-        view_clusters_bindings
-            .reserve_indices(view_clustering_buffer_size_data.max_index_list_capacity);
-        view_clusters_bindings.write_buffers(render_device, &render_queue);
+        // Make room for the appropriate number of clusters and indices. Buffers that already have
+        // it only need their counts zeroed, as no index is read before the GPU writes it.
+        let index_count = view_clustering_buffer_size_data.max_index_list_capacity;
+        view_gpu_clustering_buffers.zeroes_counts_on_gpu =
+            view_clusters_bindings.offsets_and_counts_binding().is_some()
+                && view_clusters_bindings.n_offsets == cluster_count
+                && view_clusters_bindings.n_indices == index_count;
+        if !view_gpu_clustering_buffers.zeroes_counts_on_gpu {
+            view_clusters_bindings.clear();
+            view_clusters_bindings.reserve_clusters(cluster_count);
+            view_clusters_bindings.reserve_indices(index_count);
+            view_clusters_bindings.write_buffers(render_device, &render_queue);
+        }
 
         // Allocate scratchpad offsets and counts.
         view_gpu_clustering_buffers
