@@ -36,7 +36,7 @@ use bevy_render::{
     render_asset::{prepare_assets, RenderAssets},
     render_phase::*,
     render_resource::{binding_types::uniform_buffer, *},
-    renderer::{RenderAdapter, RenderDevice, RenderQueue},
+    renderer::{RenderAdapter, RenderAdapterInfo, RenderDevice, RenderQueue},
     sync_world::{MainEntityHashSet, RenderEntity},
     view::{
         ExtractedView, Msaa, RenderVisibilityRanges, RenderVisibleEntities, RetainedViewEntity,
@@ -50,6 +50,7 @@ use bevy_transform::prelude::GlobalTransform;
 use core::any::TypeId;
 pub use prepass_bindings::*;
 use tracing::{error, warn};
+use wgpu_types::DeviceType;
 
 #[cfg(feature = "meshlet")]
 use crate::meshlet::{
@@ -266,6 +267,9 @@ pub struct PrepassPipeline {
     /// being unavailable on this platform.
     pub metadata_use_uniform_buffers: bool,
 
+    /// Whether vertex stages keep the driver from culling triangles in them.
+    pub leave_culling_to_rasterizer: bool,
+
     pub depth_clip_control_supported: bool,
 
     /// Whether binding arrays (a.k.a. bindless textures) are usable on the
@@ -278,6 +282,7 @@ pub fn init_prepass_pipeline(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
     render_adapter: Res<RenderAdapter>,
+    adapter_info: Res<RenderAdapterInfo>,
     mesh_pipeline: Res<MeshPipeline>,
     material_pipeline: Res<MaterialPipeline>,
     asset_server: Res<AssetServer>,
@@ -345,11 +350,19 @@ pub fn init_prepass_pipeline(
         metadata_use_uniform_buffers: bevy_render::storage_buffers_are_unsupported(
             &render_device.limits(),
         ),
+        leave_culling_to_rasterizer: driver_culls_slower_than_rasterizer(&adapter_info),
         depth_clip_control_supported,
         binding_arrays_are_usable: binding_arrays_are_usable(&render_device, &render_adapter),
         empty_layout: BindGroupLayoutDescriptor::new("prepass_empty_layout", &[]),
         material_pipeline: material_pipeline.clone(),
     });
+}
+
+/// AMD's Vulkan driver culls the triangles of passes that write little but depth in their vertex
+/// stage, which on the two compute units of an integrated GPU takes longer than what it drops.
+fn driver_culls_slower_than_rasterizer(adapter_info: &RenderAdapterInfo) -> bool {
+    adapter_info.device_type == DeviceType::IntegratedGpu
+        && adapter_info.driver == "AMD proprietary driver"
 }
 
 pub struct PrepassPipelineSpecializer {
@@ -421,6 +434,10 @@ impl PrepassPipeline {
         // (PBR code will use this to detect that it's running in deferred mode,
         // since that's the only time it gets called from a prepass pipeline.)
         shader_defs.push("PREPASS_PIPELINE".into());
+
+        if self.leave_culling_to_rasterizer {
+            shader_defs.push("LEAVE_CULLING_TO_RASTERIZER".into());
+        }
 
         shader_defs.push(ShaderDefVal::UInt(
             "MATERIAL_BIND_GROUP".into(),

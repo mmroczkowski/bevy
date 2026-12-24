@@ -63,6 +63,21 @@ struct Vertex {
     @builtin(vertex_index) index: u32,
 }
 
+/// Returns the position as it is. AMD's driver culls no triangles in a vertex stage that loops over reads it
+/// cannot foresee, even where the loop never runs, as here: no viewport is less than nothing wide.
+@if(LEAVE_CULLING_TO_RASTERIZER)
+fn left_to_rasterizer(position: vec3<f32>, instance_index: u32) -> vec3<f32> {
+    var unmoved = position;
+    if package::render::mesh_view_bindings::view.viewport.z < 0.0 {
+        var next = instance_index;
+        for (var step = 0u; step < u32(unmoved.x); step++) {
+            next = package::render::mesh_bindings::mesh[next].current_skin_index;
+            unmoved += package::render::mesh_bindings::mesh[next].world_from_local[0].xyz;
+        }
+    }
+    return unmoved;
+}
+
 // The instance_index parameter must match vertex_in.instance_index. This is a work around for a wgpu dx12 bug.
 // See https://github.com/gfx-rs/naga/issues/2416
 fn decompress_vertex(vertex_in: Vertex, instance_index: u32) -> UncompressedVertex {
@@ -73,6 +88,8 @@ fn decompress_vertex(vertex_in: Vertex, instance_index: u32) -> UncompressedVert
     uncompressed_vertex.position = bevy_render::utils::decompress_vertex_position(vertex_in.compressed_position, mesh_metadata.aabb_center, mesh_metadata.aabb_half_extents);
 @else
     uncompressed_vertex.position = vertex_in.position;
+@if(LEAVE_CULLING_TO_RASTERIZER)
+    uncompressed_vertex.position = left_to_rasterizer(uncompressed_vertex.position, instance_index);
 @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS && VERTEX_NORMALS_COMPRESSED)
     uncompressed_vertex.normal = bevy_render::utils::decompress_vertex_normal(vertex_in.compressed_normal);
 @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS && !VERTEX_NORMALS_COMPRESSED)
