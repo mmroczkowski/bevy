@@ -1749,10 +1749,11 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         // Make room for the appropriate number of clusters and indices. Buffers that already have
         // it only need their counts zeroed, as no index is read before the GPU writes it.
         let index_count = view_clustering_buffer_size_data.max_index_list_capacity;
-        view_gpu_clustering_buffers.zeroes_counts_on_gpu =
-            view_clusters_bindings.offsets_and_counts_binding().is_some()
-                && view_clusters_bindings.n_offsets == cluster_count
-                && view_clusters_bindings.n_indices == index_count;
+        view_gpu_clustering_buffers.zeroes_counts_on_gpu = view_clusters_bindings
+            .offsets_and_counts_binding()
+            .is_some()
+            && view_clusters_bindings.n_offsets == cluster_count
+            && view_clusters_bindings.n_indices == index_count;
         if !view_gpu_clustering_buffers.zeroes_counts_on_gpu {
             view_clusters_bindings.clear();
             view_clusters_bindings.reserve_clusters(cluster_count);
@@ -1769,7 +1770,9 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             .add_multiple(cluster_count);
 
         if let Some(new_view_clusters_bindings) = new_view_clusters_bindings {
-            commands.entity(view_entity).insert(new_view_clusters_bindings);
+            commands
+                .entity(view_entity)
+                .insert(new_view_clusters_bindings);
         }
         if let Some(new_view_gpu_clustering_buffers) = new_view_gpu_clustering_buffers {
             commands

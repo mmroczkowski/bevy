@@ -63,9 +63,7 @@ impl BufferKey {
     }
 
     fn names(&self, binding: &wgpu::BufferBinding<'_>) -> bool {
-        self.buffer == *binding.buffer
-            && self.offset == binding.offset
-            && self.size == binding.size
+        self.buffer == *binding.buffer && self.offset == binding.offset && self.size == binding.size
     }
 }
 

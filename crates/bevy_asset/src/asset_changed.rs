@@ -343,11 +343,7 @@ unsafe impl<A: AsAssetId> QueryFilter for AssetChanged<A> {
     }
 
     #[inline]
-    fn may_match_table(
-        _state: &Self::State,
-        fetch: &Self::Fetch<'_>,
-        _table: &Table,
-    ) -> bool {
+    fn may_match_table(_state: &Self::State, fetch: &Self::Fetch<'_>, _table: &Table) -> bool {
         fetch.inner.is_some()
     }
 
